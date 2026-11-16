@@ -83,7 +83,7 @@ fail("unexpected call "+repr(a))
 
 
 class Session:
-    def __init__(self, config=None, rows=60, columns=180, command=None, fixture=None):
+    def __init__(self, config=None, rows=60, columns=180, command=None, fixture=None, extra_env=None, temporary_cwd=False):
         self.tmp = tempfile.TemporaryDirectory(prefix="penguin-memory-test-")
         self.root = Path(self.tmp.name)
         self.config = config or {}
@@ -95,7 +95,10 @@ class Session:
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         self.initial = termios.tcgetattr(self.slave)
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], PENGUIN_MEMORY_FIXTURE=str(self.root))
-        self.process = subprocess.Popen([str(PENGUIN), *(command or ["k8s", "memory"])], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env)
+        if extra_env: env.update(extra_env(self.root) if callable(extra_env) else extra_env)
+        self.environment = env
+        self.cwd = self.root if temporary_cwd else None
+        self.process = subprocess.Popen([str(PENGUIN), *(command or ["k8s", "memory"])], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, cwd=self.cwd)
         self.data = bytearray()
 
     def save(self):
@@ -185,7 +188,7 @@ class MemoryTests(unittest.TestCase):
             s.send(b"\x1b[F")  # End: expose exec/NMT/thread groups.
             s.wait(lambda: s.contains("http-nio-#-exec-#"))
             before = len([c for c in s.calls() if "exec" in c and "VM.native_memory" in c[-1]])
-            s.send(b"d")
+            s.send(b"D")
             s.wait(lambda: len([c for c in s.calls() if "exec" in c and "VM.native_memory" in c[-1]]) > before)
             for call in s.calls():
                 self.assertNotIn("use-context", call)

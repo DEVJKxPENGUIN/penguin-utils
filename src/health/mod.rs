@@ -7,6 +7,9 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Args, Clone)]
 pub struct HealthArgs {
+    /// 클러스터 선택 후 종료할 때까지 시계열 dump 기록
+    #[arg(long)]
+    pub dump: bool,
     /// 앱 메모리 working set / limit 경고 비율 (%)
     #[arg(long, default_value_t = 80.0)]
     pub app_memory_warning: f64,
@@ -57,5 +60,6 @@ impl HealthArgs {
 
 pub fn run(args: HealthArgs, cancel: Arc<AtomicBool>) -> Result<()> {
     args.validate()?;
+    crate::dump::prepare(args.dump)?;
     view::run(args, cancel)
 }

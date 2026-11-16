@@ -65,7 +65,7 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 - `kubectl exec`로 읽은 Java PID(비 Java는 PID 1)의 `/proc` 메모리·스레드 통계, smaps_rollup, 해당 cgroup v1/v2의 메모리 통계
 - `jcmd`가 있으면 실행 중 JVM flags, NMT summary, 이름별 스레드 개수. 스택 전문이나 프로세스 환경변수는 화면에 출력하지 않습니다.
 
-기본 지표와 가벼운 exec 진단은 조회 완료 후 5초 간격으로 갱신합니다. 스레드 덤프·NMT·JVM flags는 앱 최초 선택 또는 새 컨테이너 발견 시 실행하고 이후 `d`로 다시 조회합니다. 화면은 조회와 별개로 반응하며 종료·이전 화면 이동 시 로컬 kubectl 자식 프로세스를 취소합니다. Prometheus scrape 주기에 따라 화면의 값이 여러 번 같을 수 있습니다. 차트는 화면 진입 후 관측한 전체 컨테이너 working set 합계이며 미수집 컨테이너는 제외됩니다.
+기본 지표와 가벼운 exec 진단은 조회 완료 후 5초 간격으로 갱신합니다. 스레드 덤프·NMT·JVM flags는 앱 최초 선택 또는 새 컨테이너 발견 시 실행하고 이후 `D`로 다시 조회합니다. 화면은 조회와 별개로 반응하며 종료·이전 화면 이동 시 로컬 kubectl 자식 프로세스를 취소합니다. Prometheus scrape 주기에 따라 화면의 값이 여러 번 같을 수 있습니다. 차트는 화면 진입 후 관측한 전체 컨테이너 working set 합계이며 미수집 컨테이너는 제외됩니다.
 
 | 키 | 동작 |
 | --- | --- |
@@ -73,7 +73,8 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 | `Enter` | 선택 |
 | `/` | 목록 검색 (`Enter` 검색 종료, `Esc` 검색 해제) |
 | `r` | 즉시 다시 조회 (진행 중이면 중복 요청 생략) |
-| `d` | 상세 화면에서 NMT·스레드까지 다시 진단 |
+| `D` | 상세 화면에서 NMT·스레드까지 다시 진단 |
+| `d` | 시계열 dump 기록 시작·중지 |
 | `PgUp` / `PgDn`, `Home` / `End` | 상세 화면 스크롤 |
 | `Esc` / `Backspace` | 이전 단계 |
 | `q` / `Ctrl-C` | 종료 및 터미널 복구 |
@@ -112,6 +113,39 @@ CPU 현재값은 `irate`로 계산한 최근 두 scrape 사이의 사용 코어 
 90초 넘게 갱신되지 않은 샘플, 지표 미수집, 매핑 불가, limit/용량 미설정은 **미확인**이며 정상으로 세지 않습니다. 데이터가 없는 값을 0으로 채우지 않고, 부분 수집 합계임을 표시합니다. 조회 실패 시 이전 화면을 유지하되 현재 건강성을 확인할 수 없다는 오류와 마지막 조회 경과 시간을 표시합니다. 서로 다른 `billing_cluster`/`cluster`의 지표가 섞인 Prometheus는 분석을 중단합니다.
 
 `1` 이상 항목, `2` 전체 노드, `3` 전체 앱, `Tab` 탭 전환, `↑↓` 대상 선택, `/` 검색, `Enter` 상세 스크롤 전환, `PgUp/PgDn` 상세 이동, `r` 즉시 갱신, `Esc` 이전, `q` 종료를 지원합니다. 기본 갱신은 조회 완료 후 5초 간격입니다. 노드·Pod·ReplicaSet과 위 workload의 클러스터 전체 목록 권한, Prometheus Service 조회·proxy 권한이 필요합니다. workload 종류별 조회 실패는 부분 점검으로 표시합니다.
+
+## 시계열 dump 기록과 CSV export
+
+```sh
+# 최초 저장소 설정: 파일, SQLite 또는 MySQL 선택
+penguin dump config
+
+# 대상을 선택한 순간부터 주기적으로 기록
+penguin k8s memory --dump
+penguin k8s health --dump
+
+# 저장 기록을 TUI에서 선택하고 Enter로 현재 디렉터리에 CSV export
+penguin dump
+
+# ID를 아는 경우 직접 export (현재 디렉터리, 기존 파일 덮어쓰기 없음)
+penguin dump export <dump-id>
+```
+
+`--dump` 없이 실행했어도 memory 상세 화면과 health 화면에서 `d`로 기록을 시작·중지할 수 있습니다. memory의 기존 추가 진단 키는 **대문자 `D`**로 변경했습니다. 설정이 없는 `--dump` 첫 실행은 저장소 설정을 먼저 안내합니다. TUI에서 설정 없이 `d`를 누르면 `penguin dump config` 안내가 나오므로 설정 후 다시 시작하세요. 다른 앱·클러스터로 이동하면 기존 기록을 마무리하고 새 대상을 별도 dump로 기록합니다. 기록을 켜 둔 상태에서는 다음 대상 선택 후 자동으로 이어서 새 기록을 만듭니다.
+
+설정은 `~/.penguin/config.json`에 저장하며 파일 권한은 `0600`입니다. 파일 저장은 `~/.penguin/dump/<dump-id>/data.csv`와 `meta.json`을 사용합니다. SQLite 기본 경로는 `~/.penguin/dump.sqlite3`이며 설정에서 변경할 수 있습니다. MySQL은 host/port/database/user/password와 TLS mode, 선택적으로 CA 파일을 입력받습니다. 기존 database에 `penguin_dump_sessions`, `penguin_dump_batches` 테이블을 생성할 권한이 필요합니다. SQLite에는 `sqlite3`, MySQL에는 MySQL 8 계열 `mysql` CLI가 PATH에 있어야 합니다.
+
+MySQL 비밀번호는 입력 중 표시하지 않고, `0600` config 파일에 저장합니다. DB 명령에는 비밀번호 대신 권한 제한된 임시 client 설정 파일을 사용하고 종료 시 제거합니다. 기존 DB profile은 과거 기록을 export할 수 있도록 config에 유지합니다. 연결 정보를 변경한 저장소의 과거 기록은 해당 profile 정보를 직접 갱신해야 할 수 있습니다. DB 모드에서도 로컬 `~/.penguin/catalog/`에 기록 ID·대상·행 수 등 목록용 metadata를 보관하므로 저장소가 잠시 오프라인이어도 목록은 볼 수 있습니다. export에는 해당 DB 연결이 필요합니다. DB에는 수집 블록을 JSON으로 저장하며 숫자 값을 보존합니다. CSV로 다시 변환하면 파일 저장과 같은 컬럼 구조가 됩니다.
+
+CSV는 **시각·대상·지표·숫자 값마다 한 행**입니다. `captured_at_utc`/`captured_at_ms`, mode, context, Prometheus, namespace, workload, pod, container, container ID, node, source, metric, value, unit, sample 시각, labels, status를 포함합니다. `context + pod + container_id + metric + labels`를 기준으로 시간순 비교하면 Pod 재생성·컨테이너 재시작과 실제 메모리 증가를 구분할 수 있습니다. Prometheus의 `id`는 메모리 pool 또는 cgroup 식별자이므로 labels 안의 `area`·`id`도 함께 구분하세요.
+
+memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, 수집된 `/proc`·cgroup 숫자, NMT reserved/committed, JVM flags, 스레드 그룹 개수를 저장합니다. health는 전체 앱·노드의 원시 지표, 5분 평균, 용량/limit, 판정 및 임계값을 보존합니다. NMT·추가 진단의 실행 주기는 바꾸지 않으며 해당 진단의 원래 수집 시각을 `sample_at_ms`로 남깁니다. Prometheus 평가 시각은 실제 scrape 시각과 다를 수 있어 별도 `evaluation_at_ms` 컬럼으로 구분하며 시계열 labels에는 넣지 않습니다. scrape 시각을 제공하는 `health_*_ts` 지표도 함께 보존합니다.
+
+누락 값은 CSV `value`를 비워 두고 status로 구분하며, 미정 JVM max(-1)도 정상 용량으로 해석하지 않습니다. 조회/exec 오류는 `collection_error`와 오류 분류 코드로 기록합니다. 비밀번호·프로세스 환경변수·스택 전문·원본 전송 오류 문자열은 dump에 저장하지 않습니다. CSV 텍스트 필드의 수식 시작 문자는 스프레드시트에서 실행되지 않도록 보호합니다.
+
+저장은 TUI와 별도 스레드에서 처리하며 종료할 때 남은 기록을 마무리합니다. 저장 오류나 큐 초과 시 기록을 중단하고 표시하며 다른 저장소로 자동 전환하지 않습니다. `penguin dump`의 `open`은 진행 중이거나 비정상 종료로 마무리되지 않은 기록, `partial`은 저장 중 오류가 있었던 기록입니다. 파일 export는 metadata가 가리키는 완전히 저장된 CSV 부분까지만 읽고, DB export는 조회 시작 시점에 확정된 블록까지만 내보냅니다. export 완료 전에는 최종 CSV 이름을 만들지 않습니다. 기록은 자동 삭제하지 않습니다.
+
+테스트나 별도 설정 공간에는 `PENGUIN_CONFIG_DIR` 환경변수로 `~/.penguin`을 대체할 수 있습니다. 기존 네트워크·프록시 설정은 변경하지 않습니다.
 
 ## 배포 동작
 
@@ -171,6 +205,7 @@ python3 tests/integration.py
 python3 tests/tui.py
 python3 tests/memory.py
 python3 tests/health.py
+python3 tests/dump.py
 python3 tests/install.py
 ```
 

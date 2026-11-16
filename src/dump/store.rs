@@ -1,0 +1,420 @@
+use super::{
+    config::{self, Backend, Paths, Profile},
+    model::{self, Batch, Meta, Scope},
+};
+use crate::command::{strings, Runner};
+use anyhow::{bail, Context, Result};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
+
+pub struct Store {
+    pub meta: Meta,
+    paths: Paths,
+    profile: Profile,
+    file: Option<File>,
+    runner: Runner,
+}
+impl Store {
+    pub fn create(paths: Paths, profile: Profile, scope: Scope, id: String) -> Result<Self> {
+        config::private_dir(&paths.root)?;
+        config::private_dir(&paths.catalog())?;
+        let at = model::millis(std::time::SystemTime::now());
+        let meta = Meta {
+            version: 1,
+            id,
+            scope,
+            profile_id: profile.id.clone(),
+            backend: profile.store.name().into(),
+            started_at_ms: at,
+            updated_at_ms: at,
+            finished_at_ms: None,
+            status: "open".into(),
+            batches: 0,
+            points: 0,
+            committed_bytes: 0,
+        };
+        let mut store = Self {
+            meta,
+            paths,
+            profile,
+            file: None,
+            runner: Runner::new(Arc::new(AtomicBool::new(false))),
+        };
+        if matches!(store.profile.store, Backend::File) {
+            config::private_dir(&store.paths.dumps())?;
+            let dir = store.paths.dumps().join(&store.meta.id);
+            config::private_dir(&dir)?;
+            let mut file = config::private_file(&dir.join("data.csv"))?;
+            file.write_all(model::HEADER.as_bytes())?;
+            file.sync_data()?;
+            store.meta.committed_bytes = model::HEADER.len() as u64;
+            store.file = Some(file);
+        } else {
+            if let Backend::Sqlite { path } = &store.profile.store {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !path.exists() {
+                    drop(config::private_file(path)?);
+                }
+            }
+            store.sql("CREATE TABLE IF NOT EXISTS penguin_dump_sessions (id VARCHAR(100) PRIMARY KEY, meta LONGTEXT NOT NULL); CREATE TABLE IF NOT EXISTS penguin_dump_batches (session_id VARCHAR(100) NOT NULL, seq BIGINT NOT NULL, payload LONGTEXT NOT NULL, PRIMARY KEY(session_id,seq));")?;
+        }
+        store.save_meta()?;
+        Ok(store)
+    }
+    fn literal(&self, text: &str) -> String {
+        literal(text, matches!(self.profile.store, Backend::Mysql { .. }))
+    }
+    fn sql(&self, sql: &str) -> Result<String> {
+        sql_run(&self.runner, &self.profile.store, sql)
+    }
+    pub fn append(&mut self, batch: &Batch) -> Result<()> {
+        let mut next = self.meta.clone();
+        next.batches += 1;
+        next.points += batch.points.len() as u64;
+        next.updated_at_ms = next.updated_at_ms.max(batch.captured_at_ms);
+        let payload = serde_json::to_string(batch)?;
+        if payload.len() > 2 * 1024 * 1024 {
+            bail!("단일 dump 블록이 2MiB를 초과했습니다");
+        }
+        if let Some(file) = &mut self.file {
+            let csv = model::csv(&next.id, next.batches, &next.scope, batch);
+            file.write_all(csv.as_bytes())?;
+            file.sync_data()?;
+            next.committed_bytes += csv.len() as u64;
+            config::atomic_json(&self.paths.dumps().join(&next.id).join("meta.json"), &next)?;
+        } else {
+            let sql=format!("{} INSERT INTO penguin_dump_batches(session_id,seq,payload) VALUES({},{},{}); REPLACE INTO penguin_dump_sessions(id,meta) VALUES({},{}); COMMIT;",begin(&self.profile.store),self.literal(&next.id),next.batches,self.literal(&payload),self.literal(&next.id),self.literal(&serde_json::to_string(&next)?));
+            self.sql(&sql)?;
+        }
+        self.meta = next;
+        config::atomic_json(
+            &self.paths.catalog().join(format!("{}.json", self.meta.id)),
+            &self.meta,
+        )?;
+        Ok(())
+    }
+    fn save_meta(&self) -> Result<()> {
+        if self.file.is_some() {
+            config::atomic_json(
+                &self.paths.dumps().join(&self.meta.id).join("meta.json"),
+                &self.meta,
+            )?;
+        } else {
+            self.sql(&format!(
+                "REPLACE INTO penguin_dump_sessions(id,meta) VALUES({},{});",
+                self.literal(&self.meta.id),
+                self.literal(&serde_json::to_string(&self.meta)?)
+            ))?;
+        }
+        config::atomic_json(
+            &self.paths.catalog().join(format!("{}.json", self.meta.id)),
+            &self.meta,
+        )
+    }
+    pub fn finish(&mut self, failed: bool) -> Result<()> {
+        self.meta.status = if failed { "partial" } else { "closed" }.into();
+        self.meta.finished_at_ms = Some(model::millis(std::time::SystemTime::now()));
+        self.save_meta()
+    }
+}
+
+fn begin(backend: &Backend) -> &'static str {
+    if matches!(backend, Backend::Mysql { .. }) {
+        "START TRANSACTION;"
+    } else {
+        "BEGIN IMMEDIATE;"
+    }
+}
+fn literal(text: &str, mysql: bool) -> String {
+    let hex = hex(text.as_bytes());
+    if mysql {
+        format!("CONVERT(X'{hex}' USING utf8mb4)")
+    } else {
+        format!("CAST(X'{hex}' AS TEXT)")
+    }
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|v| format!("{v:02X}")).collect()
+}
+fn unhex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        bail!("잘못된 DB dump 응답");
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("DB hex 해석 실패"))
+        .collect()
+}
+fn ini(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+fn sql_run(r: &Runner, backend: &Backend, sql: &str) -> Result<String> {
+    let output = match backend {
+        Backend::Sqlite { path } => r.input(
+            "sqlite3",
+            &strings(&["-batch", "-bail", "-noheader", &path.to_string_lossy()]),
+            &format!(".timeout 5000\n{sql}\n"),
+            &[],
+            Duration::from_secs(15),
+        )?,
+        Backend::Mysql {
+            host,
+            port,
+            database,
+            user,
+            password,
+            ssl_mode,
+            ssl_ca,
+        } => {
+            let mut credentials = tempfile::NamedTempFile::new()?;
+            writeln!(
+                credentials,
+                "[client]\nhost={}\nport={}\nuser={}\npassword={}\nssl-mode={}\nconnect-timeout=5",
+                ini(host),
+                port,
+                ini(user),
+                ini(password),
+                ssl_mode
+            )?;
+            if let Some(path) = ssl_ca {
+                writeln!(credentials, "ssl-ca={}", ini(&path.to_string_lossy()))?;
+            }
+            credentials.flush()?;
+            let args = vec![
+                format!("--defaults-file={}", credentials.path().display()),
+                "--no-login-paths".into(),
+                "--batch".into(),
+                "--raw".into(),
+                "--skip-column-names".into(),
+                "--default-character-set=utf8mb4".into(),
+                format!("--database={database}"),
+            ];
+            r.input("mysql", &args, sql, &[], Duration::from_secs(15))?
+        }
+        Backend::File => bail!("파일 저장소에는 SQL을 실행할 수 없습니다"),
+    };
+    if !output.success {
+        // SQL client stderr may echo a query payload or connection information.
+        // Return a category, never credentials/SQL or proxy configuration.
+        bail!(
+            "{} 저장소 명령 실패 · {}",
+            backend.name(),
+            model::error_kind(&output.error)
+        );
+    }
+    Ok(output.text)
+}
+
+pub fn catalog(paths: &Paths) -> Result<Vec<Meta>> {
+    if !paths.catalog().exists() {
+        return Ok(vec![]);
+    }
+    let mut all = vec![];
+    for item in fs::read_dir(paths.catalog())? {
+        let path = item?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let m: Meta = serde_json::from_reader(File::open(&path)?)
+            .with_context(|| format!("dump 목록 손상: {}", path.display()))?;
+        valid_id(&m.id)?;
+        if !matches!(m.scope.mode.as_str(), "memory" | "health") || m.version != 1 {
+            bail!("지원하지 않는 dump metadata");
+        }
+        all.push(m);
+    }
+    all.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then(b.id.cmp(&a.id)));
+    Ok(all)
+}
+pub fn valid_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        bail!("잘못된 dump id");
+    }
+    Ok(())
+}
+
+pub fn export(paths: &Paths, meta: &Meta, destination: &Path, r: &Runner) -> Result<u64> {
+    valid_id(&meta.id)?;
+    if destination.try_exists()? {
+        bail!(
+            "기존 export 파일은 덮어쓰지 않습니다: {}",
+            destination.display()
+        );
+    }
+    let mut output = tempfile::NamedTempFile::new_in(
+        destination.parent().context("export 디렉터리가 없습니다")?,
+    )?;
+    let result = (|| {
+        if meta.backend == "file" {
+            let dir = paths.dumps().join(&meta.id);
+            let meta: Meta = serde_json::from_reader(File::open(dir.join("meta.json"))?)?;
+            // Only copy the committed prefix. Live appends/crash tails cannot produce partial CSV rows.
+            let mut input = File::open(dir.join("data.csv"))?.take(meta.committed_bytes);
+            let mut bytes = 0;
+            let mut chunk = [0; 65536];
+            loop {
+                if r.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    bail!("Export 취소됨");
+                }
+                let n = input.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&chunk[..n])?;
+                bytes += n as u64;
+            }
+            if bytes != meta.committed_bytes {
+                bail!("dump 파일이 기록된 길이보다 짧습니다");
+            }
+            output.as_file().sync_all()?;
+            return Ok(meta.points);
+        }
+        let c = paths.load()?;
+        let p = c
+            .profiles
+            .iter()
+            .find(|p| p.id == meta.profile_id)
+            .context("이 dump의 저장소 profile이 config에 없습니다")?;
+        let mysql = matches!(p.store, Backend::Mysql { .. });
+        let encoded = sql_run(
+            r,
+            &p.store,
+            &format!(
+                "SELECT HEX(meta) FROM penguin_dump_sessions WHERE id={};",
+                literal(&meta.id, mysql)
+            ),
+        )?;
+        let current: Meta = serde_json::from_slice(&unhex(&encoded)?)?;
+        output.write_all(model::HEADER.as_bytes())?;
+        let mut points = 0;
+        for seq in 1..=current.batches {
+            let payload=sql_run(r,&p.store,&format!("SELECT HEX(payload) FROM penguin_dump_batches WHERE session_id={} AND seq={seq};",literal(&meta.id,mysql)))?;
+            let batch: Batch = serde_json::from_slice(&unhex(&payload)?)?;
+            points += batch.points.len() as u64;
+            output.write_all(model::csv(&current.id, seq, &current.scope, &batch).as_bytes())?;
+        }
+        output.as_file().sync_all()?;
+        Ok(points)
+    })();
+    let count = result?;
+    output.persist_noclobber(destination).map_err(|e| e.error)?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hex_literals_round_trip_injection_strings() {
+        let value = "a'\\; DROP TABLE x; --\n한글";
+        assert_eq!(unhex(&hex(value.as_bytes())).unwrap(), value.as_bytes());
+        assert!(!literal(value, true).contains("DROP"));
+        assert!(valid_id("../../x").is_err());
+    }
+    fn scope() -> Scope {
+        Scope {
+            mode: "memory".into(),
+            context: "ctx".into(),
+            prometheus: "monitoring/prometheus:9090".into(),
+            namespace: "default".into(),
+            workload: "Rollout/web".into(),
+        }
+    }
+    fn fixture(backend: &str) -> (tempfile::TempDir, Paths, Profile) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: temp.path().join("config"),
+        };
+        let profile = Profile {
+            id: "test-profile".into(),
+            store: if backend == "file" {
+                Backend::File
+            } else {
+                Backend::Sqlite {
+                    path: temp.path().join("db.sqlite3"),
+                }
+            },
+        };
+        paths
+            .save(&config::Config {
+                version: 1,
+                active_profile: profile.id.clone(),
+                profiles: vec![profile.clone()],
+            })
+            .unwrap();
+        (temp, paths, profile)
+    }
+    fn batch(value: f64) -> Batch {
+        Batch {
+            captured_at_ms: 123456,
+            points: vec![
+                model::Point::gauge("jvm_memory_used_bytes", Some(value), "bytes"),
+                model::Point::gauge("missing", None, "bytes"),
+            ],
+        }
+    }
+    #[test]
+    fn file_export_is_consistent_during_capture_and_ignores_crash_tail() {
+        let (_tmp, paths, profile) = fixture("file");
+        let mut s = Store::create(paths.clone(), profile, scope(), "test-1".into()).unwrap();
+        s.append(&batch(1.0)).unwrap();
+        s.append(&batch(2.0)).unwrap();
+        let output = paths.root.join("export.csv");
+        let r = Runner::new(Arc::new(AtomicBool::new(false)));
+        assert_eq!(export(&paths, &s.meta, &output, &r).unwrap(), 4);
+        let text = fs::read_to_string(&output).unwrap();
+        assert_eq!(text.lines().count(), 5);
+        assert!(text.contains(",1,bytes,"));
+        assert!(text.contains(",2,bytes,"));
+        assert!(export(&paths, &s.meta, &output, &r).is_err());
+        s.file.as_mut().unwrap().write_all(b"partial,csv").unwrap();
+        s.file.as_mut().unwrap().flush().unwrap();
+        let dest = paths.root.join("export2.csv");
+        export(&paths, &s.meta, &dest, &r).unwrap();
+        assert_eq!(fs::read_to_string(dest).unwrap(), text);
+        s.finish(false).unwrap();
+        assert_eq!(catalog(&paths).unwrap()[0].status, "closed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(paths.config()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    #[test]
+    fn sqlite_round_trip_keeps_numeric_time_series_and_errors() {
+        if std::process::Command::new("sqlite3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let (_tmp, paths, profile) = fixture("sqlite");
+        let mut s = Store::create(paths.clone(), profile, scope(), "test-2".into()).unwrap();
+        s.append(&batch(1048576.0)).unwrap();
+        s.append(&batch(2097152.0)).unwrap();
+        s.append(&Batch::new(vec![model::Point::error("upgrade_required")]))
+            .unwrap();
+        s.finish(false).unwrap();
+        let dest = paths.root.join("sqlite.csv");
+        let r = Runner::new(Arc::new(AtomicBool::new(false)));
+        assert_eq!(export(&paths, &s.meta, &dest, &r).unwrap(), 5);
+        let text = fs::read_to_string(dest).unwrap();
+        assert!(text.contains("1048576"));
+        assert!(text.contains("2097152"));
+        assert!(text.contains("upgrade_required"));
+        assert_eq!(text.lines().count(), 6);
+    }
+}

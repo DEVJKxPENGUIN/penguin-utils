@@ -176,9 +176,10 @@ struct Model {
     next_refresh: Instant,
     history: VecDeque<u64>,
     policy_stopped: bool,
+    recording: crate::dump::Control,
 }
 impl Model {
-    fn new() -> Self {
+    fn new(record: bool) -> Self {
         Self {
             stage: Stage::Clusters,
             clusters: vec![],
@@ -201,6 +202,7 @@ impl Model {
             next_refresh: Instant::now(),
             history: VecDeque::new(),
             policy_stopped: false,
+            recording: crate::dump::Control::new(record),
         }
     }
     fn labels(&self) -> Vec<String> {
@@ -316,6 +318,7 @@ impl Model {
         }
     }
     fn back(&mut self) {
+        self.recording.leave();
         self.job.take();
         self.switch(match self.stage {
             Stage::Detail => Stage::Workloads,
@@ -347,6 +350,10 @@ impl Model {
                 }
             }
             Reply::Snapshot(mut s) => {
+                self.recording.record(
+                    self.scope(),
+                    crate::dump::capture::memory(&self.scope(), &s),
+                );
                 if let Some(old) = &self.snapshot {
                     for p in &mut s.pods {
                         for c in &mut p.containers {
@@ -381,6 +388,10 @@ impl Model {
                 self.snapshot = Some(s);
             }
             Reply::Diagnostics(pod, container, id, mut d) => {
+                self.recording.record(
+                    self.scope(),
+                    crate::dump::capture::diagnostic(&self.scope(), &pod, &container, &id, &d),
+                );
                 if let Some(c) = self
                     .snapshot
                     .as_mut()
@@ -401,6 +412,9 @@ impl Model {
             }
             Reply::Progress(status) => self.status = status,
             Reply::Error(e) => {
+                if self.stage == Stage::Detail {
+                    self.recording.error(self.scope(), &e);
+                }
                 self.policy_stopped = policy_denied(&e) || e.contains("정책 접근 거부");
                 self.error = Some(clean(&e));
             }
@@ -410,6 +424,23 @@ impl Model {
             }
         }
         false
+    }
+    fn scope(&self) -> crate::dump::model::Scope {
+        crate::dump::model::Scope {
+            mode: "memory".into(),
+            context: self.context.clone(),
+            prometheus: self
+                .prometheus
+                .as_ref()
+                .map(Prometheus::label)
+                .unwrap_or_default(),
+            namespace: self.namespace.clone(),
+            workload: self
+                .workload
+                .as_ref()
+                .map(|w| format!("{}/{}", w.kind, w.name))
+                .unwrap_or_default(),
+        }
     }
     fn poll(&mut self) {
         let mut done = false;
@@ -461,7 +492,7 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(cancel: Arc<AtomicBool>) -> Result<()> {
+pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("penguin k8s memory는 대화형 터미널(TTY)에서 실행하세요");
     }
@@ -470,13 +501,14 @@ pub fn run(cancel: Arc<AtomicBool>) -> Result<()> {
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
-    let mut model = Model::new();
+    let mut model = Model::new(record);
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
         model.poll();
+        model.recording.poll();
         terminal.draw(|f| draw(f, &mut model, start.elapsed()))?;
         if !event::poll(Duration::from_millis(80))? {
             continue;
@@ -523,7 +555,16 @@ pub fn run(cancel: Arc<AtomicBool>) -> Result<()> {
                 model.editing = true;
             }
             KeyCode::Char('r') => model.refresh(false),
-            KeyCode::Char('d') if model.stage == Stage::Detail => model.refresh(true),
+            KeyCode::Char('D') if model.stage == Stage::Detail => model.refresh(true),
+            KeyCode::Char('d') if model.stage == Stage::Detail => {
+                model.recording.toggle();
+                if let Some(s) = &model.snapshot {
+                    model.recording.record(
+                        model.scope(),
+                        crate::dump::capture::memory(&model.scope(), s),
+                    );
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if model.stage == Stage::Detail {
                     model.scroll = model.scroll.saturating_sub(1);
@@ -555,7 +596,10 @@ pub fn run(cancel: Arc<AtomicBool>) -> Result<()> {
             _ => {}
         }
     }
+    model.job.take();
+    let saved = model.recording.finish();
     drop(model); // Cancel and reap kubectl children before restoring the terminal.
+    saved?;
     Ok(())
 }
 
@@ -683,18 +727,21 @@ fn draw(f: &mut ratatui::Frame<'_>, m: &mut Model, elapsed: Duration) {
         "로컬 kubeconfig의 context와 namespace 설정을 변경하지 않습니다".into()
     };
     let keys = if detail {
-        "r 즉시 갱신 · d NMT/스레드 재진단 · Esc 이전 · q 종료"
+        "r 갱신 · D NMT/스레드 재진단 · d dump 시작/중지 · Esc 이전 · q 종료"
     } else {
         "Enter 선택 · / 검색 · r 재조회 · Esc 이전 · q 종료"
     };
     f.render_widget(
-        Paragraph::new(format!("{status}\n{keys}"))
-            .style(Style::default().fg(if m.error.is_some() {
-                Color::LightRed
-            } else {
-                Color::Gray
-            }))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(format!(
+            "{status}\n{}\n{keys}",
+            clean(&m.recording.status())
+        ))
+        .style(Style::default().fg(if m.error.is_some() {
+            Color::LightRed
+        } else {
+            Color::Gray
+        }))
+        .wrap(Wrap { trim: false }),
         areas[3],
     );
 }
@@ -1115,7 +1162,7 @@ fn detail_lines(m: &Model) -> Vec<Line<'static>> {
             }
             if let Some(at) = d.deep_at {
                 lines.push(heading(format!(
-                    "  JVM 추가 진단 · {} · d 키로 재조회",
+                    "  JVM 추가 진단 · {} · D 키로 재조회",
                     age(at)
                 )));
                 for line in &d.deep {

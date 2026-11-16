@@ -111,9 +111,11 @@ struct Model {
     detail_focus: bool,
     scroll: u16,
     stopped: bool,
+    recording: crate::dump::Control,
 }
 impl Model {
     fn new(args: HealthArgs) -> Self {
+        let recording = crate::dump::Control::new(args.dump);
         Self {
             args,
             page: Page::Clusters,
@@ -133,6 +135,7 @@ impl Model {
             detail_focus: false,
             scroll: 0,
             stopped: false,
+            recording,
         }
     }
     fn rows(&self) -> Vec<&Row> {
@@ -186,6 +189,19 @@ impl Model {
         self.searching = false;
         self.detail_focus = false;
         self.error = None;
+    }
+    fn scope(&self) -> crate::dump::model::Scope {
+        crate::dump::model::Scope {
+            mode: "health".into(),
+            context: self.context.clone(),
+            prometheus: self
+                .prometheus
+                .as_ref()
+                .map(Prometheus::label)
+                .unwrap_or_default(),
+            namespace: String::new(),
+            workload: String::new(),
+        }
     }
     fn refresh(&mut self) {
         if self.job.is_some() || self.stopped {
@@ -271,6 +287,13 @@ impl Model {
                         }
                     }
                     Ok(Reply::Report(v)) => {
+                        self.recording.record(
+                            self.scope(),
+                            crate::dump::model::Batch {
+                                captured_at_ms: crate::dump::model::millis(v.at),
+                                points: v.observations.clone(),
+                            },
+                        );
                         self.error = None;
                         // Keep the selected resource stable when severity sorting changes.
                         let selected = self.rows().get(self.selected).map(|r| r.name.clone());
@@ -283,6 +306,9 @@ impl Model {
                         }
                     }
                     Err(e) => {
+                        if self.page == Page::Dashboard {
+                            self.recording.error(self.scope(), &e);
+                        }
                         self.stopped = policy_denied(&e);
                         self.error = Some(clean(&e));
                     }
@@ -306,6 +332,7 @@ impl Model {
         }
     }
     fn back(&mut self) {
+        self.recording.leave();
         self.job.take();
         self.page = match self.page {
             Page::Dashboard => Page::Prometheus,
@@ -339,6 +366,7 @@ pub fn run(args: HealthArgs, cancel: Arc<AtomicBool>) -> Result<()> {
             break;
         }
         model.poll();
+        model.recording.poll();
         terminal.draw(|f| draw(f, &mut model, start.elapsed()))?;
         if !event::poll(Duration::from_millis(80))? {
             continue;
@@ -382,6 +410,18 @@ pub fn run(args: HealthArgs, cancel: Arc<AtomicBool>) -> Result<()> {
             }
             KeyCode::Enter => model.enter(),
             KeyCode::Char('r') => model.refresh(),
+            KeyCode::Char('d') if model.page == Page::Dashboard => {
+                model.recording.toggle();
+                if let Some(report) = &model.report {
+                    model.recording.record(
+                        model.scope(),
+                        crate::dump::model::Batch {
+                            captured_at_ms: crate::dump::model::millis(report.at),
+                            points: report.observations.clone(),
+                        },
+                    );
+                }
+            }
             KeyCode::Char('/') => model.searching = true,
             KeyCode::Char('1' | '2' | '3') | KeyCode::Tab if model.page == Page::Dashboard => {
                 model.tab = match key.code {
@@ -429,7 +469,10 @@ pub fn run(args: HealthArgs, cancel: Arc<AtomicBool>) -> Result<()> {
             _ => {}
         }
     }
+    model.job.take();
+    let saved = model.recording.finish();
     drop(model);
+    saved?;
     Ok(())
 }
 
@@ -534,18 +577,22 @@ fn draw(f: &mut ratatui::Frame<'_>, m: &mut Model, elapsed: Duration) {
         "Prometheus와 기존 kubectl 인증을 사용합니다".into()
     };
     let keys = if dashboard {
-        "1 이상 / 2 노드 / 3 앱 · Enter 상세 스크롤 · / 검색 · r 갱신 · Esc 이전 · q 종료"
+        "1 이상 / 2 노드 / 3 앱 · Enter 상세 · d dump 시작/중지 · r 갱신 · q 종료"
     } else {
         "↑↓ 선택 · Enter 확인 · / 검색 · r 갱신 · Esc 이전 · q 종료"
     };
     f.render_widget(
-        Paragraph::new(format!("{}\n{keys}", clean(&status)))
-            .style(Style::default().fg(if m.error.is_some() {
-                Color::LightRed
-            } else {
-                Color::Gray
-            }))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(format!(
+            "{}\n{}\n{keys}",
+            clean(&status),
+            clean(&m.recording.status())
+        ))
+        .style(Style::default().fg(if m.error.is_some() {
+            Color::LightRed
+        } else {
+            Color::Gray
+        }))
+        .wrap(Wrap { trim: false }),
         regions[2],
     );
 }

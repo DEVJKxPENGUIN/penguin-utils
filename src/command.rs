@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsString,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -47,6 +47,34 @@ impl Runner {
         env: &[(OsString, OsString)],
         timeout: Duration,
     ) -> Result<Output> {
+        self.execute(program, args, cwd, env, timeout, None)
+    }
+    pub fn input(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &str,
+        env: &[(OsString, OsString)],
+        timeout: Duration,
+    ) -> Result<Output> {
+        self.execute(
+            program,
+            args,
+            None,
+            env,
+            timeout,
+            Some(input.as_bytes().to_vec()),
+        )
+    }
+    fn execute(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &[(OsString, OsString)],
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<Output> {
         if self.cancel.load(Ordering::SeqCst) {
             bail!("취소됨");
         }
@@ -57,7 +85,11 @@ impl Runner {
             cmd.process_group(0);
         }
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -72,6 +104,10 @@ impl Runner {
             .with_context(|| format!("{program} 실행 불가 · 설치와 PATH를 확인하세요"))?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
+        let writer = input.map(|input| {
+            let mut stream = child.stdin.take().unwrap();
+            std::thread::spawn(move || stream.write_all(&input))
+        });
         let out = std::thread::spawn(move || drain(stdout));
         let err = std::thread::spawn(move || drain(stderr));
         let start = Instant::now();
@@ -100,6 +136,9 @@ impl Runner {
         // Readers drain concurrently so large kubectl / gh responses cannot fill pipes.
         let text = out.join().unwrap_or_default();
         let error = err.join().unwrap_or_default();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         Ok(Output {
             success: status?.success(),
             text,

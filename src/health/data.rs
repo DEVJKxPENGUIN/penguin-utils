@@ -47,6 +47,7 @@ pub struct Report {
     pub apps: Vec<Row>,
     pub at: SystemTime,
     pub notices: Vec<String>,
+    pub observations: Vec<crate::dump::model::Point>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -174,17 +175,160 @@ pub fn collect(r: &Runner, ctx: &str, p: &Prometheus, args: &HealthArgs) -> Resu
     validate_cluster(&memory.iter().chain(&node).collect::<Vec<_>>())?;
     let app_rows = app_rows(&pods, &rs, &inventory, &memory, args);
     let node_rows = node_rows(&nodes, &memory, &node, args);
+    let mut observations = dump_observations(&pods, &rs, &inventory, &nodes, &memory, &node);
+    for (name, value) in [
+        ("app_memory_warning_percent", args.app_memory_warning),
+        ("app_memory_critical_percent", args.app_memory_critical),
+        ("node_cpu_warning_percent", args.node_cpu_warning),
+        ("node_cpu_critical_percent", args.node_cpu_critical),
+        ("node_memory_warning_percent", args.node_memory_warning),
+        ("node_memory_critical_percent", args.node_memory_critical),
+    ] {
+        observations.push(crate::dump::model::Point::gauge(
+            name,
+            Some(value),
+            "percent",
+        ));
+    }
+    for row in app_rows.iter().chain(&node_rows) {
+        let mut p = crate::dump::model::Point::gauge(
+            "health_severity",
+            Some(row.severity as u8 as f64),
+            "severity_code",
+        );
+        p.workload = row.name.clone();
+        p.status = match row.severity {
+            Severity::Ok => "ok",
+            Severity::Info => "info",
+            Severity::Unknown => "unknown",
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        }
+        .into();
+        observations.push(p);
+    }
     if memory.is_empty() {
         notices.push(
             "앱 메모리 지표가 수집되지 않습니다. 미확인은 정상으로 간주하지 않습니다.".into(),
         );
     }
+    observations.push(crate::dump::model::Point::gauge(
+        "collection_warning_count",
+        Some(notices.len() as f64),
+        "count",
+    ));
     Ok(Report {
         nodes: node_rows,
         apps: app_rows,
         at: SystemTime::now(),
         notices,
+        observations,
     })
+}
+
+fn dump_observations(
+    pods: &[Value],
+    rs: &[Value],
+    inventory: &[(String, Value)],
+    nodes: &[Value],
+    memory: &[Sample],
+    node: &[Sample],
+) -> Vec<crate::dump::model::Point> {
+    use crate::dump::model::Point;
+    let owners = owner_map(rs, inventory);
+    let mut points = vec![];
+    for sample in memory.iter().chain(node) {
+        let mut p = Point::sample(sample);
+        if !p.pod.is_empty() {
+            let Some(pod) = pods.iter().find(|v| {
+                text(v, "/metadata/namespace") == p.namespace && text(v, "/metadata/name") == p.pod
+            }) else {
+                continue;
+            };
+            if sample.metric().starts_with("container_")
+                && (p.container.is_empty() || p.container == "POD")
+            {
+                continue;
+            }
+            p.workload = pod_app(pod, &owners).label();
+            p.node = text(pod, "/spec/nodeName").into();
+            if let Some(status) = items_at(pod, "/status/containerStatuses")
+                .iter()
+                .chain(items_at(pod, "/status/initContainerStatuses"))
+                .chain(items_at(pod, "/status/ephemeralContainerStatuses"))
+                .find(|v| text(v, "/name") == p.container)
+            {
+                let id = text(status, "/containerID");
+                let suffix = id.split_once("://").map(|(_, s)| s).unwrap_or("");
+                if sample.label("id").starts_with('/')
+                    && !suffix.is_empty()
+                    && !sample.label("id").contains(suffix)
+                {
+                    continue;
+                }
+                p.container_id = id.into();
+            }
+        }
+        points.push(p);
+    }
+    for pod in pods {
+        let app = pod_app(pod, &owners);
+        for c in items_at(pod, "/spec/containers")
+            .iter()
+            .chain(items_at(pod, "/spec/initContainers"))
+        {
+            for (metric, pointer, unit) in [
+                ("memory_limit_bytes", "/resources/limits/memory", "bytes"),
+                (
+                    "memory_request_bytes",
+                    "/resources/requests/memory",
+                    "bytes",
+                ),
+                ("cpu_limit_cores", "/resources/limits/cpu", "cores"),
+                ("cpu_request_cores", "/resources/requests/cpu", "cores"),
+            ] {
+                let mut p = Point::gauge(
+                    metric,
+                    c.pointer(pointer)
+                        .and_then(Value::as_str)
+                        .and_then(quantity),
+                    unit,
+                );
+                p.namespace = app.namespace.clone();
+                p.workload = app.label();
+                p.pod = text(pod, "/metadata/name").into();
+                p.container = text(c, "/name").into();
+                p.container_id = items_at(pod, "/status/containerStatuses")
+                    .iter()
+                    .chain(items_at(pod, "/status/initContainerStatuses"))
+                    .find(|s| text(s, "/name") == p.container)
+                    .map(|s| text(s, "/containerID").to_string())
+                    .unwrap_or_default();
+                p.node = text(pod, "/spec/nodeName").into();
+                points.push(p);
+            }
+        }
+    }
+    for node in nodes {
+        for (metric, pointer, unit) in [
+            ("node_cpu_capacity_cores", "/status/capacity/cpu", "cores"),
+            (
+                "node_memory_capacity_bytes",
+                "/status/capacity/memory",
+                "bytes",
+            ),
+            (
+                "node_memory_allocatable_bytes",
+                "/status/allocatable/memory",
+                "bytes",
+            ),
+        ] {
+            let mut p = Point::gauge(metric, quantity(text(node, pointer)), unit);
+            p.node = text(node, "/metadata/name").into();
+            points.push(p);
+        }
+    }
+    points
 }
 
 fn validate_cluster(samples: &[&Sample]) -> Result<()> {
@@ -739,6 +883,7 @@ mod tests {
 
     fn args() -> HealthArgs {
         HealthArgs {
+            dump: false,
             app_memory_warning: 80.0,
             app_memory_critical: 90.0,
             node_cpu_warning: 80.0,
