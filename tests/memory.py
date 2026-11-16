@@ -172,6 +172,21 @@ class Session:
 
 
 class MemoryTests(unittest.TestCase):
+    def test_scrolling_kb_diagnostics_repaints_the_physical_screen(self):
+        fixture=FIXTURE.replace("Native memory tracking is not enabled", "Total: reserved=2048KB, committed=1024KB\\n- Class (reserved=512KB, committed=256KB)").replace("VmRSS: 2750000", "VmRSS:\\t2750000")
+        s=Session(fixture=fixture,rows=24,columns=80)
+        try:
+            s.enter_detail()
+            before=s.data.count(b"\x1b[2J")
+            for keys in [b"\x1b[F",b"\x1b[H",b"\x1b[6~",b"\x1b[5~",b"j",b"k"]:
+                s.send(keys)
+            self.assertGreaterEqual(s.data.count(b"\x1b[2J")-before,4)
+        finally:
+            status,data,restored=s.close()
+        self.assertEqual(status,0)
+        self.assertNotIn(b"panicked",data)
+        self.assertTrue(restored)
+
     def test_full_navigation_multiple_prometheuses_refresh_and_diagnostics(self):
         s = Session({"two_prometheuses": True})
         try:

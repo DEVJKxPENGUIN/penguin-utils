@@ -133,15 +133,27 @@ penguin dump export <dump-id>
 
 `--dump` 없이 실행했어도 memory 상세 화면과 health 화면에서 `d`로 기록을 시작·중지할 수 있습니다. memory의 기존 추가 진단 키는 **대문자 `D`**로 변경했습니다. 설정이 없는 `--dump` 첫 실행은 저장소 설정을 먼저 안내합니다. TUI에서 설정 없이 `d`를 누르면 `penguin dump config` 안내가 나오므로 설정 후 다시 시작하세요. 다른 앱·클러스터로 이동하면 기존 기록을 마무리하고 새 대상을 별도 dump로 기록합니다. 기록을 켜 둔 상태에서는 다음 대상 선택 후 자동으로 이어서 새 기록을 만듭니다.
 
-설정은 `~/.penguin/config.json`에 저장하며 파일 권한은 `0600`입니다. 파일 저장은 `~/.penguin/dump/<dump-id>/data.csv`와 `meta.json`을 사용합니다. SQLite 기본 경로는 `~/.penguin/dump.sqlite3`이며 설정에서 변경할 수 있습니다. MySQL은 host/port/database/user/password와 TLS mode, 선택적으로 CA 파일을 입력받습니다. 기존 database에 `penguin_dump_sessions`, `penguin_dump_batches` 테이블을 생성할 권한이 필요합니다. SQLite에는 `sqlite3`, MySQL에는 MySQL 8 계열 `mysql` CLI가 PATH에 있어야 합니다.
+설정은 `~/.penguin/config.json`에 저장하며 파일 권한은 `0600`입니다. 파일 저장은 `~/.penguin/dump/<dump-id>/data.csv`와 `meta.json`을 사용합니다. SQLite 기본 경로는 `~/.penguin/dump.sqlite3`이며 설정에서 변경할 수 있습니다. MySQL은 host/port/database/user/password와 TLS mode, 선택적으로 CA 파일을 입력받습니다. 기존 database에 `penguin_dump_sessions`, `penguin_dump_batches`, `penguin_memory_samples` 테이블을 생성할 권한이 필요합니다. SQLite에는 `sqlite3`, MySQL에는 MySQL 8 계열 `mysql` CLI가 PATH에 있어야 합니다.
 
-MySQL 비밀번호는 입력 중 표시하지 않고, `0600` config 파일에 저장합니다. DB 명령에는 비밀번호 대신 권한 제한된 임시 client 설정 파일을 사용하고 종료 시 제거합니다. 기존 DB profile은 과거 기록을 export할 수 있도록 config에 유지합니다. 연결 정보를 변경한 저장소의 과거 기록은 해당 profile 정보를 직접 갱신해야 할 수 있습니다. DB 모드에서도 로컬 `~/.penguin/catalog/`에 기록 ID·대상·행 수 등 목록용 metadata를 보관하므로 저장소가 잠시 오프라인이어도 목록은 볼 수 있습니다. export에는 해당 DB 연결이 필요합니다. DB에는 수집 블록을 JSON으로 저장하며 숫자 값을 보존합니다. CSV로 다시 변환하면 파일 저장과 같은 컬럼 구조가 됩니다.
+MySQL 비밀번호는 입력 중 표시하지 않고, `0600` config 파일에 저장합니다. DB 명령에는 비밀번호 대신 권한 제한된 임시 client 설정 파일을 사용하고 종료 시 제거합니다. 기존 DB profile은 과거 기록을 export할 수 있도록 config에 유지합니다. 연결 정보를 변경한 저장소의 과거 기록은 해당 profile 정보를 직접 갱신해야 할 수 있습니다. DB 모드에서도 로컬 `~/.penguin/catalog/`에 기록 ID·대상·행 수 등 목록용 metadata를 보관하므로 저장소가 잠시 오프라인이어도 목록은 볼 수 있습니다. export에는 해당 DB 연결이 필요합니다. 새 memory 기록(v2)은 `penguin_memory_samples`의 실제 숫자 컬럼에 저장합니다. context·Prometheus처럼 세션 동안 고정된 정보는 session metadata에 한 번 저장합니다. health와 기존 v1 기록은 기존 수집 블록 JSON 방식을 유지합니다. CSV export는 해당 기록의 버전에 맞는 파일 저장 형식과 같은 컬럼 구조를 사용합니다.
 
-CSV는 **시각·대상·지표·숫자 값마다 한 행**입니다. `captured_at_utc`/`captured_at_ms`, mode, context, Prometheus, namespace, workload, pod, container, container ID, node, source, metric, value, unit, sample 시각, labels, status를 포함합니다. `context + pod + container_id + metric + labels`를 기준으로 시간순 비교하면 Pod 재생성·컨테이너 재시작과 실제 메모리 증가를 구분할 수 있습니다. Prometheus의 `id`는 메모리 pool 또는 cgroup 식별자이므로 labels 안의 `area`·`id`도 함께 구분하세요.
+새 memory dump(v2)는 **Tick당 Pod·컨테이너별 한 행**입니다. 같은 수집 주기의 Prometheus 조회와 exec 진단을 합친 뒤 한 번 기록합니다. `captured_at_utc`, `pod`, `container`, `container_id` 같은 대상 컬럼 뒤에 `working_set_bytes`, `rss_bytes`, `heap_used_bytes`, `heap_committed_bytes`, `metaspace_used_bytes`, `direct_buffer_used_bytes`, `nmt_thread_committed_bytes` 등의 숫자 컬럼이 이어집니다. JVM pool과 NMT 영역은 각각의 컬럼으로 나누고 중복 scrape는 이중 합산하지 않습니다. 따라서 같은 Pod·container ID를 시간순으로 정렬해 특정 컬럼의 증감을 바로 비교할 수 있습니다.
 
-memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, 수집된 `/proc`·cgroup 숫자, NMT reserved/committed, JVM flags, 스레드 그룹 개수를 저장합니다. health는 전체 앱·노드의 원시 지표, 5분 평균, 용량/limit, 판정 및 임계값을 보존합니다. NMT·추가 진단의 실행 주기는 바꾸지 않으며 해당 진단의 원래 수집 시각을 `sample_at_ms`로 남깁니다. Prometheus 평가 시각은 실제 scrape 시각과 다를 수 있어 별도 `evaluation_at_ms` 컬럼으로 구분하며 시계열 labels에는 넣지 않습니다. scrape 시각을 제공하는 `health_*_ts` 지표도 함께 보존합니다.
+예를 들어 한 컨테이너의 두 Tick은 다음과 같은 형태입니다(설명용 일부 컬럼).
 
-누락 값은 CSV `value`를 비워 두고 status로 구분하며, 미정 JVM max(-1)도 정상 용량으로 해석하지 않습니다. 조회/exec 오류는 `collection_error`와 오류 분류 코드로 기록합니다. 비밀번호·프로세스 환경변수·스택 전문·원본 전송 오류 문자열은 dump에 저장하지 않습니다. CSV 텍스트 필드의 수식 시작 문자는 스프레드시트에서 실행되지 않도록 보호합니다.
+```csv
+captured_at_utc,pod,container,working_set_bytes,heap_used_bytes,metaspace_used_bytes,nmt_thread_committed_bytes
+2026-11-16T03:00:00.000Z,web-abc,web,2800000000,500000000,220000000,45000000
+2026-11-16T03:00:05.000Z,web-abc,web,2810000000,510000000,220000000,45000000
+```
+
+새 memory 기록의 `tick`이 같고 Pod·컨테이너가 다르면 같은 수집 주기의 서로 다른 대상입니다. 전체 refresh 종료 시 기록하므로 exec가 느리면 그 Tick의 기록 확정도 늦어집니다. 도중에 중지하면 확보된 값을 기록하고 `tick_interrupted` 상태를 남깁니다. JVM 지표에 container 라벨이 없을 때 한 컨테이너인 Pod는 `runtime_scope=pod_single_container`로 표시합니다. 여러 컨테이너라 귀속이 불명확하면 JVM 컬럼을 임의로 채우지 않고 `runtime_scope=ambiguous_pod_runtime` 및 별도 JSON으로 보존합니다. 고정 컬럼에 없는 세부 metric과 동적 스레드 그룹은 `extra_metrics_json`에 남습니다.
+
+**health와 이미 저장한 기존 memory dump(v1)의 원본·export 형식은 변경하지 않습니다.** 이들은 기존처럼 시각·대상·metric·value마다 한 행이며, `context + pod + container_id + metric + labels` 기준으로 비교합니다. 메모리 pool은 labels의 `area`·`id`로 구분합니다. 기존 dump를 새 형식으로 자동 변환하거나 수정하지 않습니다.
+
+memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, 수집된 `/proc`·cgroup 숫자, NMT reserved/committed, JVM flags, 스레드 그룹 개수를 저장합니다. health는 전체 앱·노드의 원시 지표, 5분 평균, 용량/limit, 판정 및 임계값을 보존합니다. NMT·추가 진단의 실행 주기는 바꾸지 않습니다. 새 memory는 원래 진단 시각을 `proc_sample_at_ms`·`jcmd_sample_at_ms`, Prometheus 평가 시각을 `prometheus_evaluation_at_ms`로 구분합니다. 기존 형식은 `sample_at_ms`·`evaluation_at_ms`를 유지합니다. 평가 시각은 실제 scrape 시각과 다를 수 있으며, scrape 시각을 제공하는 `health_*_ts` 지표도 함께 보존합니다.
+
+누락 값은 새 memory의 해당 metric 컬럼(기존 형식은 `value`)을 비워 두며 미정 JVM max(-1)도 정상 용량으로 해석하지 않습니다. 새 형식은 `metric_status_json`에 누락·오류 분류를 기록하고 행 전체의 `status`로 부분 수집 여부를 표시합니다. 기존 형식의 조회/exec 오류는 `collection_error` 행으로 기록합니다. 비밀번호·프로세스 환경변수·스택 전문·원본 전송 오류 문자열은 dump에 저장하지 않습니다. CSV 텍스트 필드의 수식 시작 문자는 스프레드시트에서 실행되지 않도록 보호합니다.
 
 저장은 TUI와 별도 스레드에서 처리하며 종료할 때 남은 기록을 마무리합니다. 저장 오류나 큐 초과 시 기록을 중단하고 표시하며 다른 저장소로 자동 전환하지 않습니다. `penguin dump`의 `open`은 진행 중이거나 비정상 종료로 마무리되지 않은 기록, `partial`은 저장 중 오류가 있었던 기록입니다. 파일 export는 metadata가 가리키는 완전히 저장된 CSV 부분까지만 읽고, DB export는 조회 시작 시점에 확정된 블록까지만 내보냅니다. export 완료 전에는 최종 CSV 이름을 만들지 않습니다. 기록은 자동 삭제하지 않습니다.
 

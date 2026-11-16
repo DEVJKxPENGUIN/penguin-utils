@@ -3,6 +3,7 @@ mod config;
 pub mod model;
 mod store;
 mod view;
+mod wide;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -101,8 +102,8 @@ impl Recorder {
             let mut failed = false;
             'records: for batch in rx {
                 // Bound SQL client output and packet size; every chunk retains capture time.
-                let chunks: Vec<_> = if batch.points.is_empty() {
-                    vec![&[][..]]
+                let chunks: Vec<_> = if store.meta.version == 2 || batch.points.is_empty() {
+                    vec![batch.points.as_slice()]
                 } else {
                     batch.points.chunks(1000).collect()
                 };
@@ -160,6 +161,9 @@ pub struct Control {
     last: Option<String>,
 }
 impl Control {
+    pub fn requested(&self) -> bool {
+        self.requested
+    }
     pub fn new(requested: bool) -> Self {
         Self {
             requested,

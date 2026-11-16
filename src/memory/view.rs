@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    backend::CrosstermBackend,
+    backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::Line,
@@ -177,9 +177,16 @@ struct Model {
     history: VecDeque<u64>,
     policy_stopped: bool,
     recording: crate::dump::Control,
+    dump_tick_snapshot: bool,
+    dump_tick_error: Option<String>,
 }
 impl Model {
     fn new(record: bool) -> Self {
+        let mut model = Self::empty(record);
+        model.job = Some(Job::start(Action::Clusters));
+        model
+    }
+    fn empty(record: bool) -> Self {
         Self {
             stage: Stage::Clusters,
             clusters: vec![],
@@ -198,11 +205,13 @@ impl Model {
             error: None,
             notices: vec![],
             status: String::new(),
-            job: Some(Job::start(Action::Clusters)),
+            job: None,
             next_refresh: Instant::now(),
             history: VecDeque::new(),
             policy_stopped: false,
             recording: crate::dump::Control::new(record),
+            dump_tick_snapshot: false,
+            dump_tick_error: None,
         }
     }
     fn labels(&self) -> Vec<String> {
@@ -255,6 +264,10 @@ impl Model {
     fn refresh(&mut self, deep: bool) {
         if self.job.is_some() || self.policy_stopped {
             return;
+        }
+        if self.stage == Stage::Detail {
+            self.dump_tick_snapshot = false;
+            self.dump_tick_error = None;
         }
         let action = match self.stage {
             Stage::Clusters => Action::Clusters,
@@ -318,6 +331,7 @@ impl Model {
         }
     }
     fn back(&mut self) {
+        self.finish_dump_tick(true);
         self.recording.leave();
         self.job.take();
         self.switch(match self.stage {
@@ -350,10 +364,7 @@ impl Model {
                 }
             }
             Reply::Snapshot(mut s) => {
-                self.recording.record(
-                    self.scope(),
-                    crate::dump::capture::memory(&self.scope(), &s),
-                );
+                self.dump_tick_snapshot = true;
                 if let Some(old) = &self.snapshot {
                     for p in &mut s.pods {
                         for c in &mut p.containers {
@@ -388,10 +399,6 @@ impl Model {
                 self.snapshot = Some(s);
             }
             Reply::Diagnostics(pod, container, id, mut d) => {
-                self.recording.record(
-                    self.scope(),
-                    crate::dump::capture::diagnostic(&self.scope(), &pod, &container, &id, &d),
-                );
                 if let Some(c) = self
                     .snapshot
                     .as_mut()
@@ -413,17 +420,60 @@ impl Model {
             Reply::Progress(status) => self.status = status,
             Reply::Error(e) => {
                 if self.stage == Stage::Detail {
-                    self.recording.error(self.scope(), &e);
+                    self.dump_tick_error = Some(e.clone());
                 }
                 self.policy_stopped = policy_denied(&e) || e.contains("정책 접근 거부");
                 self.error = Some(clean(&e));
             }
             Reply::Done => {
+                if self.stage == Stage::Detail {
+                    self.finish_dump_tick(false);
+                }
                 self.next_refresh = Instant::now() + Duration::from_secs(5);
                 return true;
             }
         }
         false
+    }
+    fn finish_dump_tick(&mut self, interrupted: bool) {
+        if !self.dump_tick_snapshot && self.dump_tick_error.is_none() {
+            return;
+        }
+        let scope = self.scope();
+        let mut batch = if self.dump_tick_snapshot {
+            self.snapshot
+                .as_ref()
+                .map(|s| crate::dump::capture::memory(&scope, s))
+                .unwrap_or_else(|| crate::dump::model::Batch::new(vec![]))
+        } else {
+            let mut points = vec![];
+            if let Some(snapshot) = &self.snapshot {
+                for pod in &snapshot.pods {
+                    for c in &pod.containers {
+                        let mut p = crate::dump::model::Point::gauge("_target", None, "event");
+                        p.namespace = scope.namespace.clone();
+                        p.pod = pod.name.clone();
+                        p.container = c.name.clone();
+                        p.container_id = c.id.clone();
+                        p.node = pod.node.clone();
+                        points.push(p);
+                    }
+                }
+            }
+            crate::dump::model::Batch::new(points)
+        };
+        if let Some(error) = self.dump_tick_error.take() {
+            batch.points.push(crate::dump::model::Point::error(
+                crate::dump::model::error_kind(&error),
+            ));
+        }
+        if interrupted {
+            batch
+                .points
+                .push(crate::dump::model::Point::error("tick_interrupted"));
+        }
+        self.dump_tick_snapshot = false;
+        self.recording.record(scope, batch);
     }
     fn scope(&self) -> crate::dump::model::Scope {
         crate::dump::model::Scope {
@@ -500,8 +550,8 @@ pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
     let _restore = Restore;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
     let mut model = Model::new(record);
+    let mut previous_view = None;
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -509,7 +559,12 @@ pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
         }
         model.poll();
         model.recording.poll();
-        terminal.draw(|f| draw(f, &mut model, start.elapsed()))?;
+        render_frame(
+            &mut terminal,
+            &mut model,
+            start.elapsed(),
+            &mut previous_view,
+        )?;
         if !event::poll(Duration::from_millis(80))? {
             continue;
         }
@@ -557,12 +612,19 @@ pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
             KeyCode::Char('r') => model.refresh(false),
             KeyCode::Char('D') if model.stage == Stage::Detail => model.refresh(true),
             KeyCode::Char('d') if model.stage == Stage::Detail => {
+                // Commit an in-flight partial tick before stopping. Starting in
+                // the middle of a refresh waits for Done instead of splitting it.
+                if model.recording.requested() {
+                    model.finish_dump_tick(true);
+                }
                 model.recording.toggle();
-                if let Some(s) = &model.snapshot {
-                    model.recording.record(
-                        model.scope(),
-                        crate::dump::capture::memory(&model.scope(), s),
-                    );
+                if model.job.is_none() {
+                    if let Some(s) = &model.snapshot {
+                        model.recording.record(
+                            model.scope(),
+                            crate::dump::capture::memory(&model.scope(), s),
+                        );
+                    }
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -596,10 +658,30 @@ pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
             _ => {}
         }
     }
+    model.finish_dump_tick(true);
     model.job.take();
     let saved = model.recording.finish();
     drop(model); // Cancel and reap kubectl children before restoring the terminal.
     saved?;
+    Ok(())
+}
+
+fn render_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    model: &mut Model,
+    elapsed: Duration,
+    previous: &mut Option<(Stage, u16)>,
+) -> Result<()> {
+    let view = (model.stage, model.scroll);
+    if *previous != Some(view) {
+        // Erase the physical terminal and invalidate Ratatui's previous buffer
+        // when moving the viewport. A logical Clear widget alone does not erase
+        // stale cells left by a terminal's wide-character/diff rendering.
+        terminal.clear()?;
+    }
+    terminal.draw(|frame| draw(frame, model, elapsed))?;
+    // draw() clamps the scroll position after wrapping to the current width.
+    *previous = Some((model.stage, model.scroll));
     Ok(())
 }
 
@@ -1177,6 +1259,16 @@ fn detail_lines(m: &Model) -> Vec<Line<'static>> {
     lines.push(Line::from("Non-heap = Metaspace/Class Space/Code Cache. 스레드 스택·Direct Buffer·기타 네이티브 할당 전체를 뜻하지 않습니다."));
     lines.push(Line::from("committed는 JVM이 확보한 용량이며 물리 메모리 RSS와 다릅니다. max/limit은 상한이며 선할당량이 아닙니다."));
     lines.push(Line::from("NMT가 비활성이면 시작 옵션 -XX:NativeMemoryTracking=summary가 필요합니다. 이 도구는 설정이나 앱을 변경하지 않습니다."));
+    for line in &mut lines {
+        for span in &mut line.spans {
+            // A Line must not contain cursor-affecting controls. /proc commonly
+            // uses tabs before the numeric kB fields; make their width explicit.
+            span.content = clean(&span.content)
+                .replace('\t', "    ")
+                .replace('\n', " ")
+                .into();
+        }
+    }
     lines
 }
 
@@ -1197,6 +1289,117 @@ fn ambiguous_jvms(samples: &[Sample]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn diagnostic_model() -> Model {
+        let mut model = Model::empty(false);
+        model.stage = Stage::Detail;
+        model.context = "ctx".into();
+        model.namespace = "default".into();
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        model.snapshot = Some(Snapshot {
+            at: future,
+            warnings: vec![],
+            pods: vec![Pod {
+                name: "web-pod".into(),
+                node: "node-a".into(),
+                phase: "Running".into(),
+                deleting: false,
+                samples: vec![],
+                containers: vec![data::Container {
+                    name: "web".into(),
+                    id: "containerd://one".into(),
+                    limit: Some(3.0 * 1024.0 * 1024.0 * 1024.0),
+                    request: None,
+                    cpu_limit: String::new(),
+                    cpu_request: String::new(),
+                    running: true,
+                    restarts: 0,
+                    last_reason: String::new(),
+                    flags: vec![],
+                    diagnostics: Diagnostics {
+                        lightweight: "STATUS: VmRSS:\t314159 kB\nSMAPS: Pss:\t271828 kB".into(),
+                        light_at: Some(future),
+                        deep: (0..100)
+                            .map(|n| format!("영역 {n} reserved=1024KB, committed=512KB"))
+                            .collect(),
+                        deep_at: Some(future),
+                        error: Some("첫 오류\n둘째 오류\t추가 설명".into()),
+                    },
+                }],
+            }],
+        });
+        model
+    }
+    #[test]
+    fn detail_lines_have_explicit_width_and_no_embedded_controls() {
+        let model = diagnostic_model();
+        let lines = detail_lines(&model);
+        assert!(lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .all(|s| !s.content.chars().any(char::is_control)));
+        assert!(lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .any(|s| s.content.contains("VmRSS:    314159 kB")));
+    }
+    #[test]
+    fn scrolling_back_restores_the_same_korean_and_kb_content() {
+        use ratatui::backend::TestBackend;
+        for (width, height) in [(80, 24), (40, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut model = diagnostic_model();
+            let mut previous = None;
+            render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+            let initial = terminal.backend().buffer().clone();
+            for position in [50, 80, 20, 0] {
+                model.scroll = position;
+                render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+            }
+            assert_eq!(*terminal.backend().buffer(), initial);
+        }
+    }
+    #[test]
+    fn viewport_moves_erase_physical_cells_but_idle_refresh_does_not() {
+        use ratatui::{layout::Rect, TerminalOptions, Viewport};
+        use std::{cell::RefCell, io::Write, rc::Rc};
+        #[derive(Clone)]
+        struct Writer(Rc<RefCell<Vec<u8>>>);
+        impl Write for Writer {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        fn erased(b: &[u8]) -> bool {
+            b.windows(3).any(|w| w == b"\x1b[J")
+                || b.windows(4).any(|w| w == b"\x1b[0J" || w == b"\x1b[2J")
+        }
+        let bytes = Rc::new(RefCell::new(vec![]));
+        let backend = CrosstermBackend::new(Writer(bytes.clone()));
+        let mut terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let mut model = diagnostic_model();
+        let mut previous = None;
+        render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+        assert!(erased(&bytes.borrow()));
+        bytes.borrow_mut().clear();
+        render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+        assert!(!erased(&bytes.borrow()));
+        for position in [70, 0] {
+            bytes.borrow_mut().clear();
+            model.scroll = position;
+            render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+            assert!(erased(&bytes.borrow()));
+        }
+    }
     fn sample(name: &str, labels: &[(&str, &str)], value: f64) -> Sample {
         let mut m: BTreeMap<_, _> = labels
             .iter()

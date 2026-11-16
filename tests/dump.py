@@ -31,7 +31,7 @@ class DumpSession(Session):
                 if invalid: path.mkdir()
                 profile["path"] = str(path)
             if backend == "mysql":
-                profile.update(host="127.0.0.1", port=int(os.environ["PENGUIN_TEST_MYSQL_PORT"]), database="penguin_dump_test", user="root", password="", ssl_mode="REQUIRED")
+                profile.update(host="127.0.0.1", port=int(os.environ["PENGUIN_TEST_MYSQL_PORT"]), database=os.environ.get("PENGUIN_TEST_MYSQL_DATABASE","penguin_dump_test"), user="root", password="", ssl_mode="REQUIRED")
             cfg = {"version": 1, "active_profile": "test-profile", "profiles": [profile]}
             (config_root / "config.json").write_text(json.dumps(cfg))
             return {"PENGUIN_CONFIG_DIR": str(config_root)}
@@ -49,7 +49,11 @@ class DumpSession(Session):
         if meta["backend"] == "file":
             path = self.root / "penguin/dump" / meta["id"] / "data.csv"
             with path.open("rb") as f: text = f.read(meta["committed_bytes"]).decode()
-            return any(r["metric"] == metric and r["value"] and float(r["value"]) == value for r in csv.DictReader(io.StringIO(text)))
+            rows=list(csv.DictReader(io.StringIO(text)))
+            if meta["version"]==2:
+                column={"container_memory_working_set_bytes":"working_set_bytes","container_memory_rss":"rss_bytes"}[metric]
+                return any(r[column] and float(r[column])==value for r in rows)
+            return any(r["metric"] == metric and r["value"] and float(r["value"]) == value for r in rows)
         with sqlite3.connect(self.root / "record.sqlite3") as db:
             payloads = db.execute("select payload from penguin_dump_batches where session_id=?", (meta["id"],)).fetchall()
         return any(p["metric"] == metric and p["value"] == value for (payload,) in payloads for p in json.loads(payload)["points"])
@@ -113,9 +117,15 @@ class DumpTests(unittest.TestCase):
             exported = s.root / f'penguin-memory-{meta["id"]}.csv'
             s.wait(exported.exists)
             with exported.open(newline="") as f: rows = list(csv.DictReader(f))
-            values = [float(r["value"]) for r in rows if r["metric"] == "container_memory_working_set_bytes"]
+            values = [float(r["working_set_bytes"]) for r in rows if r["working_set_bytes"]]
             self.assertIn(2766*1048576, values)
             self.assertIn(2800*1048576, values)
+            self.assertNotIn("metric",rows[0])
+            self.assertIn("heap_used_bytes",rows[0])
+            self.assertIn("metaspace_used_bytes",rows[0])
+            self.assertIn("nmt_thread_committed_bytes",rows[0])
+            self.assertEqual(len(rows),len({(r["tick"],r["pod"],r["container"]) for r in rows}))
+            self.assertTrue(any(r["proc_rss_bytes"] for r in rows))
             self.assertTrue(all(r["captured_at_utc"].endswith("Z") for r in rows))
             self.assertNotIn("HIDDEN_SECRET", exported.read_text())
             self.assertEqual(stat.S_IMODE(exported.stat().st_mode), 0o600)
@@ -190,9 +200,10 @@ class DumpTests(unittest.TestCase):
             s.send(b"d")
             s.wait(s.completed)
             rows = s.export_cli()
-            self.assertTrue(any(r["metric"]=="jvm_memory_committed_bytes" for r in rows))
-            self.assertTrue(any(r["metric"]=="container_memory_working_set_bytes" for r in rows))
-            self.assertTrue(any(r["metric"]=="proc_status_VmRSS" for r in rows))
+            self.assertTrue(any(r["heap_committed_bytes"] for r in rows))
+            self.assertTrue(any(r["working_set_bytes"] for r in rows))
+            self.assertTrue(any(r["proc_rss_bytes"] for r in rows))
+            self.assertEqual(len(rows),len({(r["tick"],r["pod"],r["container"]) for r in rows}))
         finally:
             status, _, restored = s.close()
         self.assertEqual(status, 0)
