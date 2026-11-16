@@ -83,19 +83,19 @@ fail("unexpected call "+repr(a))
 
 
 class Session:
-    def __init__(self, config=None, rows=60, columns=180):
+    def __init__(self, config=None, rows=60, columns=180, command=None, fixture=None):
         self.tmp = tempfile.TemporaryDirectory(prefix="penguin-memory-test-")
         self.root = Path(self.tmp.name)
         self.config = config or {}
         self.save()
         binary = self.root / "kubectl"
-        binary.write_text(FIXTURE)
+        binary.write_text(fixture or FIXTURE)
         binary.chmod(0o755)
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         self.initial = termios.tcgetattr(self.slave)
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], PENGUIN_MEMORY_FIXTURE=str(self.root))
-        self.process = subprocess.Popen([str(PENGUIN), "k8s", "memory"], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env)
+        self.process = subprocess.Popen([str(PENGUIN), *(command or ["k8s", "memory"])], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env)
         self.data = bytearray()
 
     def save(self):

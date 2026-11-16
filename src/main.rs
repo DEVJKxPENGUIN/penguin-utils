@@ -2,6 +2,7 @@ mod actions;
 mod command;
 mod deploy;
 mod git;
+mod health;
 mod kube;
 mod memory;
 mod ui;
@@ -44,6 +45,8 @@ enum Commands {
 enum K8sCommands {
     /// 클러스터 → Prometheus → namespace → 앱 메모리 분석 TUI
     Memory,
+    /// 클러스터 전체 앱 메모리·노드 CPU/메모리 건강성 점검
+    Health(health::HealthArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -128,8 +131,11 @@ fn run() -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let signal = cancel.clone();
     ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::SeqCst))?;
-    if matches!(cli.command, Commands::K8s { .. }) {
-        return memory::run(cancel);
+    if let Commands::K8s { command } = cli.command {
+        return match command {
+            K8sCommands::Memory => memory::run(cancel),
+            K8sCommands::Health(args) => health::run(args, cancel),
+        };
     }
     let (tx, rx) = mpsc::channel();
     let (args, demo) = match cli.command {

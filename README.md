@@ -86,6 +86,33 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 
 기존 kubectl 인증과 네트워크·프록시 설정을 그대로 사용하며 다른 접속 경로로 우회하지 않습니다. 명시적인 정책 접근 거부가 발생하면 추가 조회를 중단합니다.
 
+## Kubernetes 클러스터 건강성
+
+```sh
+penguin k8s health
+penguin k8s health --app-memory-warning 75 --app-memory-critical 90 \
+  --node-cpu-warning 80 --node-cpu-critical 95 \
+  --node-memory-warning 80 --node-memory-critical 90
+```
+
+context와 Prometheus를 선택하면 **전체 namespace**의 Deployment, Rollout, StatefulSet, DaemonSet, Job과 소유 Pod를 함께 점검합니다. 미수집 앱과 limit 미설정 컨테이너도 목록에 남기며, 0 replica 앱·종료 Job은 현재 자원 소비와 구분해 `참고`로 표시합니다. 독립 Pod도 포함합니다. memory와 같은 Prometheus 자동 탐색과 Kubernetes 인증을 사용하고, 클러스터 전체에 exec를 실행하지 않습니다.
+
+| 판정 대상 | 비율의 분자 / 분모 | 기본 경고 / 위험 |
+| --- | --- | --- |
+| 앱 메모리 | 컨테이너 working set의 최근 5분 평균 / 해당 컨테이너 memory limit | 80% / 90% |
+| 노드 CPU | 노드 실제 사용 코어 수의 최근 5분 평균 / Node capacity CPU | 80% / 90% |
+| 노드 메모리 | 노드 실제 사용 메모리의 최근 5분 평균 / Node allocatable memory | 80% / 90% |
+
+각 임계값은 위 CLI 옵션으로 변경할 수 있습니다 (`0 < warning < critical <= 100`). 임계값 이상이면 해당 상태로 판정합니다. 앱은 **가장 나쁜 컨테이너 상태**를 사용하므로 다른 컨테이너의 큰 limit이나 여러 replica의 합계에 문제가 가려지지 않습니다. 앱의 현재/평균 합계와 컨테이너별 WS·RSS·캐시·limit, 수집된 JVM heap/non-heap/direct 지표는 상세 창에 표시합니다. 선언한 request를 실제 CPU·메모리 사용량으로 간주하지 않습니다.
+
+CPU 현재값은 `irate`로 계산한 최근 두 scrape 사이의 사용 코어 수이고, 5분 평균은 `rate(...[5m])`입니다. 메모리 평균은 `avg_over_time(...[5m])`이며, 5분 창에 존재하는 가용 샘플을 평균하므로 시작한 지 5분이 안 된 컨테이너는 더 짧은 관측 구간일 수 있습니다. 현재값의 순간적인 초과만으로 경고하지 않습니다. 노드가 `Ready!=True`이거나 `MemoryPressure`/`DiskPressure`/`PIDPressure=True`를 보고하는 경우에는 해당 명시적 상태를 즉시 위험으로 표시합니다.
+
+노드 CPU는 kubelet → cAdvisor root → node exporter 순서로 수집된 지표를 찾습니다. 노드 메모리는 node exporter의 `MemTotal - MemAvailable` → kubelet working set → cAdvisor root working set 순서로 찾습니다. node exporter가 없더라도 cAdvisor root 지표가 수집되면 점검할 수 있습니다. 선택한 원천·물리 capacity·allocatable을 상세 창에 표시합니다. node exporter의 회수 가능 메모리 반영값과 working set은 정의가 다르므로 원천을 함께 확인하세요. node exporter CPU는 idle을 제외한 시간으로 계산합니다.
+
+90초 넘게 갱신되지 않은 샘플, 지표 미수집, 매핑 불가, limit/용량 미설정은 **미확인**이며 정상으로 세지 않습니다. 데이터가 없는 값을 0으로 채우지 않고, 부분 수집 합계임을 표시합니다. 조회 실패 시 이전 화면을 유지하되 현재 건강성을 확인할 수 없다는 오류와 마지막 조회 경과 시간을 표시합니다. 서로 다른 `billing_cluster`/`cluster`의 지표가 섞인 Prometheus는 분석을 중단합니다.
+
+`1` 이상 항목, `2` 전체 노드, `3` 전체 앱, `Tab` 탭 전환, `↑↓` 대상 선택, `/` 검색, `Enter` 상세 스크롤 전환, `PgUp/PgDn` 상세 이동, `r` 즉시 갱신, `Esc` 이전, `q` 종료를 지원합니다. 기본 갱신은 조회 완료 후 5초 간격입니다. 노드·Pod·ReplicaSet과 위 workload의 클러스터 전체 목록 권한, Prometheus Service 조회·proxy 권한이 필요합니다. workload 종류별 조회 실패는 부분 점검으로 표시합니다.
+
 ## 배포 동작
 
 1. 현재 저장소의 브랜치가 `feature/*`인지 확인하고 HEAD 커밋을 고정합니다. 미커밋·미추적 파일이 있으면 종료합니다.
@@ -143,6 +170,7 @@ cargo build --locked
 python3 tests/integration.py
 python3 tests/tui.py
 python3 tests/memory.py
+python3 tests/health.py
 python3 tests/install.py
 ```
 
