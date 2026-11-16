@@ -1,0 +1,23 @@
+[package]
+name = "penguin"
+version = "0.1.0"
+edition = "2021"
+description = "Animated terminal utilities for development and deployment"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+ctrlc = "3"
+fs2 = "0.4"
+libc = "0.2"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+url = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
+
