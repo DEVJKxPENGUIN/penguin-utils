@@ -3,6 +3,7 @@ mod command;
 mod deploy;
 mod git;
 mod kube;
+mod memory;
 mod ui;
 
 use anyhow::{bail, Result};
@@ -26,12 +27,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Kubernetes 조회 도구
+    K8s {
+        #[command(subcommand)]
+        command: K8sCommands,
+    },
     /// feature/*를 배포 브랜치에 머지하고 빌드·배포를 추적합니다
     Deploy(DeployArgs),
     /// 원격 변경 없이 인증·workflow·클러스터 매핑을 검사합니다
     Doctor(DoctorArgs),
     /// 실제 Git·네트워크 작업 없이 애니메이션 화면을 미리 봅니다
     Demo,
+}
+
+#[derive(Subcommand)]
+enum K8sCommands {
+    /// 클러스터 → Prometheus → namespace → 앱 메모리 분석 TUI
+    Memory,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -116,8 +128,12 @@ fn run() -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let signal = cancel.clone();
     ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::SeqCst))?;
+    if matches!(cli.command, Commands::K8s { .. }) {
+        return memory::run(cancel);
+    }
     let (tx, rx) = mpsc::channel();
     let (args, demo) = match cli.command {
+        Commands::K8s { .. } => unreachable!(),
         Commands::Deploy(args) => (args, false),
         Commands::Doctor(args) => (
             DeployArgs {

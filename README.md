@@ -6,6 +6,7 @@ Rust로 만든 개발 유틸리티 CLI입니다. `ratatui` 전체 화면에서 G
 cd /path/to/penguin  # 소스 저장소 경로
 ./install.sh
 penguin demo
+penguin k8s memory
 
 # 프로젝트 저장소 안에서 실행
 cd ~/git/evian
@@ -44,6 +45,46 @@ Rust/Cargo는 빌드 전에 설치돼 있어야 합니다. Git·gh·kubectl과 �
 - Git 작성자와 커미터가 설정돼 있어야 합니다. 저장소의 hooks·서명 설정은 그대로 적용되며 대화형 입력이 필요한 설정은 오류/시간 초과로 종료될 수 있습니다.
 
 지원 원격 URL은 `github-secure.kakaocorp.com`, `gitbill.devel.kakao.com`의 HTTP(S)/SSH 형식이며 프로젝트 이름은 `evian`, `tahiti`, `bahama`입니다. 기존 Kakao Git 인증 경로에 맞춰 Git 전송과 `gh api`는 `gitbill.devel.kakao.com`을 사용합니다. 원래 remote 설정은 바꾸지 않습니다. fetch URL과 push URL이 다른 저장소를 가리키거나 URL이 여러 개면 종료합니다.
+
+## Kubernetes 메모리 분석
+
+```sh
+penguin k8s memory
+```
+
+저장소 밖에서도 실행할 수 있는 전체 화면 TUI입니다. 로컬 `kubectl config view`의 **context(클러스터·인증 조합)** → Prometheus → namespace → Deployment/Rollout 순서로 선택합니다. 선택한 context를 모든 명령에 명시하므로 현재 kubeconfig context·namespace는 변경하지 않습니다.
+
+Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`를 나타내거나 9090 포트/`prometheus` 포트를 제공하는 후보를 찾고, Kubernetes Service proxy를 통한 `vector(1)` 쿼리로 실제 Query API를 검증합니다. 확인된 서비스가 하나면 자동 선택하고, 여러 개면 목록을 표시합니다. 발견되지 않거나 API 접근에 실패하면 이유를 표시하며 Prometheus 없는 분석으로 전환하지 않습니다. 사용자 지정 이름·라벨·포트와 별도 경로 prefix만 사용하는 Prometheus는 자동 탐색되지 않을 수 있습니다.
+
+앱 목록에는 **현재 소유 Pod의 메모리 지표가 선택한 Prometheus에 존재하는 Deployment/Rollout만** 나옵니다. cAdvisor 컨테이너 메모리만 수집되는 앱도 대상이며, JVM 등 런타임 지표는 수집되는 항목만 표시합니다. workload UID → ReplicaSet 소유 관계 → Pod를 따라가므로 stable/canary Pod를 함께 확인하며, 같은 라벨의 무관한 Pod는 포함하지 않습니다. 0 replica 앱은 표시하지 않습니다.
+
+상세 화면은 다음을 보여줍니다.
+
+- Pod·컨테이너별 request/limit, working set/limit 비율, RSS, usage, 파일 캐시, swap, OS 스레드·프로세스, 누적 OOM 지표, 재시작 횟수
+- JVM heap/non-heap의 used/committed/max와 pool별 Metaspace·Class Space·Code Cache, direct/mapped buffer, Java 스레드 상태, JVM 인식 CPU, GC 지표
+- `kubectl exec`로 읽은 Java PID(비 Java는 PID 1)의 `/proc` 메모리·스레드 통계, smaps_rollup, 해당 cgroup v1/v2의 메모리 통계
+- `jcmd`가 있으면 실행 중 JVM flags, NMT summary, 이름별 스레드 개수. 스택 전문이나 프로세스 환경변수는 화면에 출력하지 않습니다.
+
+기본 지표와 가벼운 exec 진단은 조회 완료 후 5초 간격으로 갱신합니다. 스레드 덤프·NMT·JVM flags는 앱 최초 선택 또는 새 컨테이너 발견 시 실행하고 이후 `d`로 다시 조회합니다. 화면은 조회와 별개로 반응하며 종료·이전 화면 이동 시 로컬 kubectl 자식 프로세스를 취소합니다. Prometheus scrape 주기에 따라 화면의 값이 여러 번 같을 수 있습니다. 차트는 화면 진입 후 관측한 전체 컨테이너 working set 합계이며 미수집 컨테이너는 제외됩니다.
+
+| 키 | 동작 |
+| --- | --- |
+| `↑` / `↓`, `j` / `k` | 목록 선택 또는 상세 스크롤 |
+| `Enter` | 선택 |
+| `/` | 목록 검색 (`Enter` 검색 종료, `Esc` 검색 해제) |
+| `r` | 즉시 다시 조회 (진행 중이면 중복 요청 생략) |
+| `d` | 상세 화면에서 NMT·스레드까지 다시 진단 |
+| `PgUp` / `PgDn`, `Home` / `End` | 상세 화면 스크롤 |
+| `Esc` / `Backspace` | 이전 단계 |
+| `q` / `Ctrl-C` | 종료 및 터미널 복구 |
+
+지표가 없으면 `—`로 표시하며 0으로 간주하지 않습니다. 음수인 JVM max는 미정 값으로 표시합니다. 중복 scrape의 동일 pool은 중복 합산하지 않고, Pod cgroup·pause 컨테이너를 앱 컨테이너에 더하지 않습니다. container 라벨 없는 JVM 지표는 Pod 단위로 표시하며 여러 컨테이너 중 임의로 배정하지 않습니다. RSS와 JVM committed 차이는 측정 기준이 다른 값들의 비교이므로 네이티브 메모리 실측값이나 누수 판정으로 해석하지 마세요.
+
+메모리 지표는 `namespace`/`pod`, `kubernetes_namespace`/`kubernetes_pod_name`(또는 `kubernetes_pod`), `k8s_namespace_name`/`k8s_pod_name` 라벨 조합을 지원합니다. 여러 `billing_cluster`의 같은 이름 Pod가 섞이면 분석을 중단합니다. 다른 라벨 구성이거나 Pod 식별 라벨이 없는 수집 방식은 지원하지 않습니다.
+
+필요한 Kubernetes 권한은 namespaces·services 전체 목록, 대상 namespace의 deployments·rollouts(설치된 경우)·replicasets·pods 조회, `services/proxy` 조회와 `pods/exec` 실행 권한입니다. 실행에는 `kubectl`, 대화형 터미널이 필요하며 Git/gh/argocd는 사용하지 않습니다. exec는 컨테이너의 `sh`·`cat`을 사용하고 `jcmd`는 선택 사항입니다. exec 오류(`Upgrade request required` 등), jcmd 미설치, NMT 비활성은 화면에 표시하며 Prometheus 결과는 계속 표시합니다. NMT는 JVM 시작 시 `-XX:NativeMemoryTracking=summary` 설정이 필요하고 외부 네이티브 할당을 모두 추적하지는 않습니다. 도구가 NMT를 활성화하거나 배포·컨테이너 설정을 변경하지 않습니다.
+
+기존 kubectl 인증과 네트워크·프록시 설정을 그대로 사용하며 다른 접속 경로로 우회하지 않습니다. 명시적인 정책 접근 거부가 발생하면 추가 조회를 중단합니다.
 
 ## 배포 동작
 
@@ -101,6 +142,7 @@ cargo test --locked
 cargo build --locked
 python3 tests/integration.py
 python3 tests/tui.py
+python3 tests/memory.py
 python3 tests/install.py
 ```
 
