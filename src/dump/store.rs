@@ -22,11 +22,21 @@ pub struct Store {
 }
 impl Store {
     pub fn create(paths: Paths, profile: Profile, scope: Scope, id: String) -> Result<Self> {
+        let version = if scope.mode == "memory" { 3 } else { 1 };
+        Self::create_version(paths, profile, scope, id, version)
+    }
+    fn create_version(
+        paths: Paths,
+        profile: Profile,
+        scope: Scope,
+        id: String,
+        version: u32,
+    ) -> Result<Self> {
         config::private_dir(&paths.root)?;
         config::private_dir(&paths.catalog())?;
         let at = model::millis(std::time::SystemTime::now());
         let meta = Meta {
-            version: if scope.mode == "memory" { 2 } else { 1 },
+            version,
             id,
             scope,
             profile_id: profile.id.clone(),
@@ -51,8 +61,8 @@ impl Store {
             let dir = store.paths.dumps().join(&store.meta.id);
             config::private_dir(&dir)?;
             let mut file = config::private_file(&dir.join("data.csv"))?;
-            let header = if store.meta.version == 2 {
-                wide::header()
+            let header = if store.meta.version >= 2 {
+                wide::header_for(store.meta.version)
             } else {
                 model::HEADER.into()
             };
@@ -70,8 +80,8 @@ impl Store {
                 }
             }
             store.sql("CREATE TABLE IF NOT EXISTS penguin_dump_sessions (id VARCHAR(100) PRIMARY KEY, meta LONGTEXT NOT NULL); CREATE TABLE IF NOT EXISTS penguin_dump_batches (session_id VARCHAR(100) NOT NULL, seq BIGINT NOT NULL, payload LONGTEXT NOT NULL, PRIMARY KEY(session_id,seq));")?;
-            if store.meta.version == 2 {
-                store.sql(&wide::sql_schema())?;
+            if store.meta.version >= 2 {
+                store.sql(&wide::sql_schema_for(store.meta.version))?;
             }
         }
         store.save_meta()?;
@@ -85,32 +95,34 @@ impl Store {
     }
     pub fn append(&mut self, batch: &Batch) -> Result<()> {
         let mut next = self.meta.clone();
-        if next.version == 2 && next.batches == 0 {
+        if next.version >= 2 && next.batches == 0 {
             next.started_at_ms = next.started_at_ms.min(batch.captured_at_ms);
         }
         next.batches += 1;
-        let rows = if next.version == 2 {
+        let rows = if next.version >= 2 {
             wide::rows(&next.scope, batch)
         } else {
             vec![]
         };
-        next.points += if next.version == 2 {
+        next.points += if next.version >= 2 {
             rows.len()
         } else {
             batch.points.len()
         } as u64;
         next.updated_at_ms = next.updated_at_ms.max(batch.captured_at_ms);
-        let payload = if next.version == 2 {
+        let payload = if next.version >= 2 {
             serde_json::to_string(&rows)?
         } else {
             serde_json::to_string(batch)?
         };
-        if payload.len() > 2 * 1024 * 1024 {
-            bail!("단일 dump 블록이 2MiB를 초과했습니다");
+        let limit = if next.version >= 3 { 16 } else { 2 };
+        if payload.len() > limit * 1024 * 1024 {
+            bail!("단일 dump 블록이 {limit}MiB를 초과했습니다");
         }
         if let Some(file) = &mut self.file {
-            let csv = if next.version == 2 {
-                wide::csv(
+            let csv = if next.version >= 2 {
+                wide::csv_for(
+                    next.version,
                     &next.id,
                     next.batches,
                     &next.scope,
@@ -125,10 +137,15 @@ impl Store {
             next.committed_bytes += csv.len() as u64;
             config::atomic_json(&self.paths.dumps().join(&next.id).join("meta.json"), &next)?;
         } else {
-            let insert = if next.version == 2 {
-                wide::sql_insert(&next.id, next.batches, batch.captured_at_ms, &rows, |v| {
-                    self.literal(v)
-                })
+            let insert = if next.version >= 2 {
+                wide::sql_insert_for(
+                    next.version,
+                    &next.id,
+                    next.batches,
+                    batch.captured_at_ms,
+                    &rows,
+                    |v| self.literal(v),
+                )
             } else {
                 format!(
                     "INSERT INTO penguin_dump_batches(session_id,seq,payload) VALUES({},{},{});",
@@ -286,7 +303,8 @@ pub fn catalog(paths: &Paths) -> Result<Vec<Meta>> {
         let m: Meta = serde_json::from_reader(File::open(&path)?)
             .with_context(|| format!("dump 목록 손상: {}", path.display()))?;
         valid_id(&m.id)?;
-        if !matches!(m.scope.mode.as_str(), "memory" | "health") || ![1, 2].contains(&m.version) {
+        if !matches!(m.scope.mode.as_str(), "memory" | "health") || ![1, 2, 3].contains(&m.version)
+        {
             bail!("지원하지 않는 dump metadata");
         }
         all.push(m);
@@ -354,19 +372,27 @@ pub fn export(paths: &Paths, meta: &Meta, destination: &Path, r: &Runner) -> Res
             ),
         )?;
         let current: Meta = serde_json::from_slice(&unhex(&encoded)?)?;
-        if current.version == 2 {
-            output.write_all(wide::header().as_bytes())?;
+        if current.version >= 2 {
+            output.write_all(wide::header_for(current.version).as_bytes())?;
             let mut points = 0;
             for seq in 1..=current.batches {
                 let response = sql_run(
                     r,
                     &p.store,
-                    &wide::sql_select(&meta.id, seq, |v| literal(v, mysql)),
+                    &wide::sql_select_for(current.version, &meta.id, seq, |v| literal(v, mysql)),
                 )?;
                 for line in response.lines() {
-                    let (at, row) = decode_wide_row(line)?;
+                    let (at, row) = decode_wide_row(current.version, line)?;
                     output.write_all(
-                        wide::csv(&current.id, seq, &current.scope, at, &[row]).as_bytes(),
+                        wide::csv_for(
+                            current.version,
+                            &current.id,
+                            seq,
+                            &current.scope,
+                            at,
+                            &[row],
+                        )
+                        .as_bytes(),
                     )?;
                     points += 1;
                 }
@@ -390,10 +416,11 @@ pub fn export(paths: &Paths, meta: &Meta, destination: &Path, r: &Runner) -> Res
     Ok(count)
 }
 
-fn decode_wide_row(line: &str) -> Result<(u64, wide::Row)> {
+fn decode_wide_row(version: u32, line: &str) -> Result<(u64, wide::Row)> {
     let fields: Vec<_> = line.split('\t').collect();
-    let metrics = wide::columns();
-    let expected = 1 + wide::SQL_TEXT.len() + wide::SQL_TIME.len() + metrics.len() + 2;
+    let metrics = wide::columns_for(version);
+    let original = 1 + wide::SQL_TEXT.len() + wide::SQL_TIME.len() + metrics.len() + 2;
+    let expected = original + usize::from(version >= 3);
     if fields.len() != expected {
         bail!("memory dump DB 행의 컬럼 수가 다릅니다");
     }
@@ -423,19 +450,19 @@ fn decode_wide_row(line: &str) -> Result<(u64, wide::Row)> {
         jcmd_sample_at_ms: optional(fields[11])?,
         ..wide::Row::default()
     };
-    for (name, value) in metrics
-        .into_iter()
-        .zip(&fields[12..12 + wide::columns().len()])
-    {
+    for (name, value) in metrics.iter().zip(&fields[12..12 + metrics.len()]) {
         if !value.is_empty() && *value != "NULL" {
             let v: f64 = value.parse()?;
             if v.is_finite() {
-                row.metrics.insert(name, v);
+                row.metrics.insert(name.clone(), v);
             }
         }
     }
-    row.metric_status = serde_json::from_slice(&unhex(fields[expected - 2])?)?;
-    row.extras = serde_json::from_slice(&unhex(fields[expected - 1])?)?;
+    row.metric_status = serde_json::from_slice(&unhex(fields[original - 2])?)?;
+    row.extras = serde_json::from_slice(&unhex(fields[original - 1])?)?;
+    if version >= 3 {
+        row.native = serde_json::from_slice(&unhex(fields[original])?)?;
+    }
     Ok((at, row))
 }
 
@@ -547,12 +574,14 @@ mod tests {
         assert_eq!(text.lines().count(), 6);
     }
     #[test]
-    fn memory_v2_has_one_row_per_tick_and_real_sql_metric_columns() {
-        for backend in ["file", "sqlite"] {
+    fn memory_wide_versions_have_one_row_per_tick_and_real_sql_metric_columns() {
+        for (backend, version) in [("file", 2), ("sqlite", 2), ("file", 3), ("sqlite", 3)] {
             let (_tmp, paths, profile) = fixture(backend);
             let mut scope = scope();
             scope.mode = "memory".into();
-            let mut s = Store::create(paths.clone(), profile, scope, "wide-1".into()).unwrap();
+            let mut s =
+                Store::create_version(paths.clone(), profile, scope, "wide-1".into(), version)
+                    .unwrap();
             for (at, value) in [(100, 100.0), (200, 200.0)] {
                 let mut points = vec![];
                 for (metric, v) in [
@@ -573,7 +602,7 @@ mod tests {
                 .unwrap();
             }
             s.finish(false).unwrap();
-            assert_eq!(s.meta.version, 2);
+            assert_eq!(s.meta.version, version);
             assert_eq!(s.meta.points, 2);
             assert_eq!(s.meta.batches, 2);
             let dest = paths.root.join("wide.csv");
@@ -589,11 +618,18 @@ mod tests {
             assert!(!text.lines().next().unwrap().contains(",metric,"));
             if backend == "sqlite" {
                 assert_eq!(
-                    s.sql("SELECT working_set_bytes FROM penguin_memory_samples WHERE seq=2;")
-                        .unwrap()
-                        .trim()
-                        .parse::<f64>()
-                        .unwrap(),
+                    s.sql(&format!(
+                        "SELECT working_set_bytes FROM {} WHERE seq=2;",
+                        if version >= 3 {
+                            "penguin_memory_samples_v3"
+                        } else {
+                            "penguin_memory_samples"
+                        }
+                    ))
+                    .unwrap()
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap(),
                     200.0
                 );
                 assert_eq!(

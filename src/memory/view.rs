@@ -1,6 +1,6 @@
 use super::{
     data::{self, Cluster, Diagnostics, Discovery, Pod, Prometheus, Sample, Snapshot, Workload},
-    diagnostic,
+    debug, diagnostic, MemoryArgs,
 };
 use crate::command::{clean, policy_denied, Runner};
 use anyhow::{bail, Result};
@@ -23,7 +23,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
-        Arc,
+        Arc, Mutex,
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
@@ -50,6 +50,7 @@ enum Action {
         workload: Workload,
         deep: bool,
         known: Vec<String>,
+        native: Arc<Mutex<debug::Collector>>,
     },
 }
 enum Reply {
@@ -58,7 +59,7 @@ enum Reply {
     Namespaces(Vec<String>),
     Workloads(Discovery<Workload>),
     Snapshot(Snapshot),
-    Diagnostics(String, String, String, Diagnostics),
+    Diagnostics(String, String, String, Box<Diagnostics>),
     Progress(String),
     Error(String),
     Done,
@@ -95,9 +96,11 @@ impl Job {
                         workload,
                         deep,
                         known,
+                        native,
                     } => {
                         let snapshot = data::snapshot(&r, &ctx, &ns, &prometheus, &workload)?;
                         let pods = snapshot.pods.clone();
+                        native.lock().unwrap().retain(&ctx, &ns, &pods);
                         let _ = tx.send(Reply::Snapshot(snapshot));
                         for pod in pods {
                             for container in pod.containers.iter().filter(|c| c.running) {
@@ -109,20 +112,53 @@ impl Job {
                                     pod.name, container.name
                                 )));
                                 let full = deep || !known.contains(&container.id);
-                                let d = diagnostic::collect(
+                                let mut d = diagnostic::collect(
                                     &r,
                                     &ctx,
                                     &ns,
                                     &pod.name,
                                     &container.name,
-                                    full,
+                                    full && !native.lock().unwrap().enabled(),
                                 );
+                                if d.error.is_none() {
+                                    let version = pod
+                                        .samples
+                                        .iter()
+                                        .find(|s| {
+                                            s.metric() == "jvm_info"
+                                                && (data::container_label(s).is_empty()
+                                                    || data::container_label(s) == container.name)
+                                        })
+                                        .map(|s| s.label("version"));
+                                    native.lock().unwrap().collect(
+                                        &r,
+                                        debug::Target {
+                                            ctx: &ctx,
+                                            ns: &ns,
+                                            pod: &pod.name,
+                                            container: &container.name,
+                                            id: &container.id,
+                                            version,
+                                        },
+                                        full,
+                                        &mut d,
+                                    );
+                                } else if native.lock().unwrap().enabled() {
+                                    d.native = Some(super::native::Snapshot {
+                                        sampled_at_ms: super::native::millis(),
+                                        finished_at_ms: super::native::millis(),
+                                        nmt_status: "app_exec_failed".into(),
+                                        smaps_status: "unavailable".into(),
+                                        attribution_status: "unavailable".into(),
+                                        ..super::native::Snapshot::default()
+                                    });
+                                }
                                 let denied = d.error.as_ref().is_some_and(|e| policy_denied(e));
                                 let _ = tx.send(Reply::Diagnostics(
                                     pod.name.clone(),
                                     container.name.clone(),
                                     container.id.clone(),
-                                    d,
+                                    Box::new(d),
                                 ));
                                 if denied {
                                     bail!("정책 접근 거부 · 추가 조회를 중단했습니다");
@@ -179,10 +215,15 @@ struct Model {
     recording: crate::dump::Control,
     dump_tick_snapshot: bool,
     dump_tick_error: Option<String>,
+    native: Arc<Mutex<debug::Collector>>,
 }
 impl Model {
-    fn new(record: bool) -> Self {
-        let mut model = Self::empty(record);
+    fn new(args: &MemoryArgs) -> Self {
+        let mut model = Self::empty(args.dump);
+        model.native = Arc::new(Mutex::new(debug::Collector::new(debug::Options {
+            image: args.debug_image.clone(),
+            enabled: !args.no_debug_container,
+        })));
         model.job = Some(Job::start(Action::Clusters));
         model
     }
@@ -212,6 +253,10 @@ impl Model {
             recording: crate::dump::Control::new(record),
             dump_tick_snapshot: false,
             dump_tick_error: None,
+            native: Arc::new(Mutex::new(debug::Collector::new(debug::Options {
+                image: String::new(),
+                enabled: false,
+            }))),
         }
     }
     fn labels(&self) -> Vec<String> {
@@ -292,6 +337,7 @@ impl Model {
                     .filter(|c| c.diagnostics.deep_at.is_some())
                     .map(|c| c.id.clone())
                     .collect(),
+                native: self.native.clone(),
             },
         };
         self.launch(action, "조회 중");
@@ -334,6 +380,7 @@ impl Model {
         self.finish_dump_tick(true);
         self.recording.leave();
         self.job.take();
+        self.native.lock().unwrap().clear();
         self.switch(match self.stage {
             Stage::Detail => Stage::Workloads,
             Stage::Workloads => Stage::Namespaces,
@@ -414,7 +461,7 @@ impl Model {
                         d.deep_at = c.diagnostics.deep_at;
                     }
                     // Never keep old lightweight data after an exec failure.
-                    c.diagnostics = d;
+                    c.diagnostics = *d;
                 }
             }
             Reply::Progress(status) => self.status = status,
@@ -542,7 +589,7 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
+pub fn run(cancel: Arc<AtomicBool>, args: MemoryArgs) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("penguin k8s memory는 대화형 터미널(TTY)에서 실행하세요");
     }
@@ -550,7 +597,7 @@ pub fn run(cancel: Arc<AtomicBool>, record: bool) -> Result<()> {
     let _restore = Restore;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut model = Model::new(record);
+    let mut model = Model::new(&args);
     let mut previous_view = None;
     let start = Instant::now();
     loop {
@@ -877,6 +924,11 @@ fn bytes(n: Option<f64>) -> String {
 }
 fn number(n: Option<f64>) -> String {
     n.map(|n| format!("{n:.0}")).unwrap_or_else(|| "—".into())
+}
+fn signed_bytes(n: Option<f64>) -> String {
+    n.filter(|v| v.is_finite())
+        .map(|v| format!("{:+.1} MiB", v / 1048576.0))
+        .unwrap_or_else(|| "—".into())
 }
 fn percent(value: Option<f64>, limit: Option<f64>) -> String {
     match (value, limit) {
@@ -1242,6 +1294,80 @@ fn detail_lines(m: &Model) -> Vec<Line<'static>> {
             for line in d.lightweight.lines() {
                 lines.push(Line::from(format!("  {}", clean(line))));
             }
+            if let Some(n) = &d.native {
+                lines.push(heading(format!(
+                    "  임시 JDK · {} · NMT {} / smaps {}",
+                    n.debug_container, n.nmt_status, n.smaps_status
+                )));
+                lines.push(row(
+                    "NMT / 매핑 RSS 수집 시각",
+                    format!(
+                        "{} ~ {} ms · PID {} / start {}",
+                        n.sampled_at_ms, n.finished_at_ms, n.pid, n.process_start_ticks
+                    ),
+                ));
+                for (label, key) in [
+                    ("매핑 전체 RSS", "mapping_rss_bytes"),
+                    ("Anonymous 페이지", "mapping_anonymous_bytes"),
+                    ("익명 매핑 RSS (Java heap 포함)", "mapping_anon_rss_bytes"),
+                    (
+                        "[heap] 매핑 RSS (Java heap 아님)",
+                        "mapping_native_heap_rss_bytes",
+                    ),
+                    ("파일 매핑 RSS", "mapping_file_rss_bytes"),
+                    (
+                        "NMT로 식별한 Java Heap RSS",
+                        "mapping_nmt_java_heap_rss_bytes",
+                    ),
+                    (
+                        "NMT로 식별한 Thread Stack RSS",
+                        "mapping_nmt_thread_stack_rss_bytes",
+                    ),
+                ] {
+                    lines.push(row(label, bytes(n.metrics.get(key).copied())));
+                }
+                lines.push(row(
+                    "기준 대비 RSS / anonymous 증감",
+                    format!(
+                        "{} / {}",
+                        signed_bytes(n.metrics.get("mapping_rss_delta_bytes").copied()),
+                        signed_bytes(n.metrics.get("mapping_anonymous_delta_bytes").copied())
+                    ),
+                ));
+                lines.push(row(
+                    "매핑 수 / NMT 주소 귀속",
+                    format!("{} / {}", n.mappings.len(), n.attribution_status),
+                ));
+                for (category, value) in &n.nmt {
+                    lines.push(row(
+                        &format!("NMT/{category}"),
+                        format!(
+                            "committed {} · reserved {} · committed Δ {}",
+                            bytes(Some(value.committed_bytes as f64)),
+                            bytes(Some(value.reserved_bytes as f64)),
+                            signed_bytes(value.committed_delta_bytes.map(|v| v as f64))
+                        ),
+                    ));
+                }
+                let mut top: Vec<_> = n.mappings.iter().collect();
+                top.sort_by_key(|m| std::cmp::Reverse(m.rss_bytes));
+                lines.push(heading("  RSS 상위 매핑 (전체 매핑은 dump JSON에 저장)"));
+                for m in top.iter().take(12) {
+                    lines.push(Line::from(format!(
+                        "  {}-{} {} {} · RSS {} · anon {} · {}",
+                        m.start,
+                        m.end,
+                        m.permissions,
+                        m.name,
+                        bytes(Some(m.rss_bytes as f64)),
+                        bytes(Some(m.anonymous_bytes as f64)),
+                        m.nmt_category.as_deref().unwrap_or("NMT 영역 미식별")
+                    )));
+                }
+                if n.attribution_status == "nmt_detail_unavailable" {
+                    lines.push(Line::from("  NMT summary는 영역별 총량 비교만 가능합니다. 주소별 귀속에는 JVM 시작 옵션 NativeMemoryTracking=detail이 필요합니다."));
+                }
+            }
             if let Some(at) = d.deep_at {
                 lines.push(heading(format!(
                     "  JVM 추가 진단 · {} · D 키로 재조회",
@@ -1258,7 +1384,7 @@ fn detail_lines(m: &Model) -> Vec<Line<'static>> {
     lines.push(Line::from("Working set ≈ cgroup usage − inactive file. JVM 힙 외 메모리와 일부 캐시·커널 메모리도 포함합니다."));
     lines.push(Line::from("Non-heap = Metaspace/Class Space/Code Cache. 스레드 스택·Direct Buffer·기타 네이티브 할당 전체를 뜻하지 않습니다."));
     lines.push(Line::from("committed는 JVM이 확보한 용량이며 물리 메모리 RSS와 다릅니다. max/limit은 상한이며 선할당량이 아닙니다."));
-    lines.push(Line::from("NMT가 비활성이면 시작 옵션 -XX:NativeMemoryTracking=summary가 필요합니다. 이 도구는 설정이나 앱을 변경하지 않습니다."));
+    lines.push(Line::from("NMT가 비활성이면 JVM 시작 옵션 NativeMemoryTracking=summary(주소 귀속은 detail)가 필요합니다. 임시 JDK는 앱을 재시작하거나 JVM 옵션을 변경하지 않습니다."));
     for line in &mut lines {
         for span in &mut line.spans {
             // A Line must not contain cursor-affecting controls. /proc commonly
@@ -1323,6 +1449,7 @@ mod tests {
                             .collect(),
                         deep_at: Some(future),
                         error: Some("첫 오류\n둘째 오류\t추가 설명".into()),
+                        native: None,
                     },
                 }],
             }],

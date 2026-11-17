@@ -75,6 +75,7 @@ pub struct Diagnostics {
     pub deep: Vec<String>,
     pub deep_at: Option<SystemTime>,
     pub error: Option<String>,
+    pub native: Option<super::native::Snapshot>,
 }
 
 #[derive(Clone, Debug)]

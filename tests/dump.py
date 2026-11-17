@@ -50,7 +50,7 @@ class DumpSession(Session):
             path = self.root / "penguin/dump" / meta["id"] / "data.csv"
             with path.open("rb") as f: text = f.read(meta["committed_bytes"]).decode()
             rows=list(csv.DictReader(io.StringIO(text)))
-            if meta["version"]==2:
+            if meta["version"]>=2:
                 column={"container_memory_working_set_bytes":"working_set_bytes","container_memory_rss":"rss_bytes"}[metric]
                 return any(r[column] and float(r[column])==value for r in rows)
             return any(r["metric"] == metric and r["value"] and float(r["value"]) == value for r in rows)

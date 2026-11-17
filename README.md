@@ -63,9 +63,16 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 - Pod·컨테이너별 request/limit, working set/limit 비율, RSS, usage, 파일 캐시, swap, OS 스레드·프로세스, 누적 OOM 지표, 재시작 횟수
 - JVM heap/non-heap의 used/committed/max와 pool별 Metaspace·Class Space·Code Cache, direct/mapped buffer, Java 스레드 상태, JVM 인식 CPU, GC 지표
 - `kubectl exec`로 읽은 Java PID(비 Java는 PID 1)의 `/proc` 메모리·스레드 통계, smaps_rollup, 해당 cgroup v1/v2의 메모리 통계
-- `jcmd`가 있으면 실행 중 JVM flags, NMT summary, 이름별 스레드 개수. 스택 전문이나 프로세스 환경변수는 화면에 출력하지 않습니다.
+- 임시 JDK 컨테이너에서 조회한 실행 중 JVM flags, NMT 영역별 reserved/committed 및 최초 성공 수집 대비 증감, 이름별 스레드 개수
+- `/proc/<Java PID>/smaps`의 매핑별 RSS/PSS/Anonymous/Private Dirty/Swap, 종류별 합계와 RSS 상위 매핑. 스택 전문이나 프로세스 환경변수는 출력·저장하지 않습니다.
 
-기본 지표와 가벼운 exec 진단은 조회 완료 후 5초 간격으로 갱신합니다. 스레드 덤프·NMT·JVM flags는 앱 최초 선택 또는 새 컨테이너 발견 시 실행하고 이후 `D`로 다시 조회합니다. 화면은 조회와 별개로 반응하며 종료·이전 화면 이동 시 로컬 kubectl 자식 프로세스를 취소합니다. Prometheus scrape 주기에 따라 화면의 값이 여러 번 같을 수 있습니다. 차트는 화면 진입 후 관측한 전체 컨테이너 working set 합계이며 미수집 컨테이너는 제외됩니다.
+기본 지표·exec·NMT·매핑 RSS는 조회 완료 후 5초 간격으로 갱신합니다. JVM flags·스레드 목록은 앱 최초 선택 또는 새 컨테이너 발견 시 실행하고 이후 `D`로 다시 조회합니다. 화면은 조회와 별개로 반응하며 종료·이전 화면 이동 시 로컬 kubectl 자식 프로세스를 취소합니다. Prometheus scrape 주기에 따라 화면의 값이 여러 번 같을 수 있습니다. 차트는 화면 진입 후 관측한 전체 컨테이너 working set 합계이며 미수집 컨테이너는 제외됩니다.
+
+기본적으로 선택한 Java 컨테이너의 PID namespace를 대상으로 ephemeral JDK 컨테이너를 추가합니다. `jvm_info`의 major 버전으로 이미지를 선택하며 기본 경로는 billing-manifests의 인증 도메인과 공개 이미지 proxy group을 조합한 `repo-secure.kakaocorp.com/docker-proxy-group/azul/zulu-openjdk:{major}-latest`입니다. Zulu 25.0.1 앱에는 같은 업데이트의 `25.0.1-25.30` 태그를 사용합니다. 앱 Pod의 기존 imagePullSecrets를 그대로 사용하며 Secret은 수정하지 않습니다. 이미지가 다르면 `--debug-image <호환-JDK-이미지>`로 지정할 수 있습니다. `--no-debug-container`는 기존 앱 컨테이너 exec만 사용합니다.
+
+임시 컨테이너는 앱 Java 프로세스와 같은 effective UID/GID, `SYS_PTRACE` capability로 실행하며 privileged·hostPID는 사용하지 않습니다. 생성 전 Pod UID·resourceVersion·container ID, 조회 전후 Java PID·프로세스 시작 시각을 확인합니다. 같은 대상은 재사용하고 앱 재시작 시 기준값을 분리합니다. 화면을 나가거나 종료하면 디버그 컨테이너 자신의 stop 파일로 종료를 요청하며, 연결이 끊어져도 마지막 진단 후 약 5분이면 종료합니다. 종료된 ephemeral container 항목은 Kubernetes 특성상 Pod 교체까지 남습니다. 이미지 pull·RBAC 실패는 표시하고 같은 실패 때문에 매 갱신마다 새 컨테이너를 만들지 않습니다.
+
+NMT summary만 켜져 있어도 영역별 총량·증감과 매핑별 RSS를 함께 볼 수 있습니다. NMT 주소 영역과 개별 매핑을 연결하려면 앱 JVM이 `-XX:NativeMemoryTracking=detail`로 시작돼 있어야 합니다. summary에서는 `nmt_detail_unavailable`로 표시하며 임의로 귀속하지 않습니다. detail에서도 한 매핑 전체가 단일 NMT reserved 영역에 포함될 때만 귀속하고, 경계가 겹치면 미식별로 남깁니다. `[heap]`은 OS의 native heap 매핑이며 Java Heap을 뜻하지 않습니다. 이름 기반 매핑 종류와 Anonymous 페이지 속성도 구분합니다. NMT·smaps는 순차 조회라 완전히 동시인 스냅샷은 아니며 수집 시작·종료 시각을 보존합니다.
 
 | 키 | 동작 |
 | --- | --- |
@@ -83,7 +90,7 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 
 메모리 지표는 `namespace`/`pod`, `kubernetes_namespace`/`kubernetes_pod_name`(또는 `kubernetes_pod`), `k8s_namespace_name`/`k8s_pod_name` 라벨 조합을 지원합니다. 여러 `billing_cluster`의 같은 이름 Pod가 섞이면 분석을 중단합니다. 다른 라벨 구성이거나 Pod 식별 라벨이 없는 수집 방식은 지원하지 않습니다.
 
-필요한 Kubernetes 권한은 namespaces·services 전체 목록, 대상 namespace의 deployments·rollouts(설치된 경우)·replicasets·pods 조회, `services/proxy` 조회와 `pods/exec` 실행 권한입니다. 실행에는 `kubectl`, 대화형 터미널이 필요하며 Git/gh/argocd는 사용하지 않습니다. exec는 컨테이너의 `sh`·`cat`을 사용하고 `jcmd`는 선택 사항입니다. exec 오류(`Upgrade request required` 등), jcmd 미설치, NMT 비활성은 화면에 표시하며 Prometheus 결과는 계속 표시합니다. NMT는 JVM 시작 시 `-XX:NativeMemoryTracking=summary` 설정이 필요하고 외부 네이티브 할당을 모두 추적하지는 않습니다. 도구가 NMT를 활성화하거나 배포·컨테이너 설정을 변경하지 않습니다.
+필요한 Kubernetes 권한은 namespaces·services 전체 목록, 대상 namespace의 deployments·rollouts(설치된 경우)·replicasets·pods 조회, `services/proxy` 조회와 `pods/exec`, 기본 임시 진단에는 `pods/ephemeralcontainers` patch 권한입니다. 클러스터 admission 정책도 해당 securityContext를 허용해야 합니다. 실행에는 `kubectl`, 대화형 터미널이 필요하며 Git/gh/argocd는 사용하지 않습니다. 앱에는 `sh`·`cat`, 진단 이미지에는 JDK의 jcmd·sh·coreutils가 필요합니다. 앱 이미지에 jcmd를 설치하지 않습니다. exec·attach 오류, NMT 비활성, smaps 미수집은 이유를 구분하고 Prometheus 결과는 계속 표시합니다. NMT는 JVM 시작 옵션이 필요하고 외부 네이티브 할당을 모두 추적하지는 않습니다. 도구가 NMT를 활성화하거나 앱을 재시작·재배포하지 않습니다.
 
 기존 kubectl 인증과 네트워크·프록시 설정을 그대로 사용하며 다른 접속 경로로 우회하지 않습니다. 명시적인 정책 접근 거부가 발생하면 추가 조회를 중단합니다.
 
@@ -133,11 +140,13 @@ penguin dump export <dump-id>
 
 `--dump` 없이 실행했어도 memory 상세 화면과 health 화면에서 `d`로 기록을 시작·중지할 수 있습니다. memory의 기존 추가 진단 키는 **대문자 `D`**로 변경했습니다. 설정이 없는 `--dump` 첫 실행은 저장소 설정을 먼저 안내합니다. TUI에서 설정 없이 `d`를 누르면 `penguin dump config` 안내가 나오므로 설정 후 다시 시작하세요. 다른 앱·클러스터로 이동하면 기존 기록을 마무리하고 새 대상을 별도 dump로 기록합니다. 기록을 켜 둔 상태에서는 다음 대상 선택 후 자동으로 이어서 새 기록을 만듭니다.
 
-설정은 `~/.penguin/config.json`에 저장하며 파일 권한은 `0600`입니다. 파일 저장은 `~/.penguin/dump/<dump-id>/data.csv`와 `meta.json`을 사용합니다. SQLite 기본 경로는 `~/.penguin/dump.sqlite3`이며 설정에서 변경할 수 있습니다. MySQL은 host/port/database/user/password와 TLS mode, 선택적으로 CA 파일을 입력받습니다. 기존 database에 `penguin_dump_sessions`, `penguin_dump_batches`, `penguin_memory_samples` 테이블을 생성할 권한이 필요합니다. SQLite에는 `sqlite3`, MySQL에는 MySQL 8 계열 `mysql` CLI가 PATH에 있어야 합니다.
+설정은 `~/.penguin/config.json`에 저장하며 파일 권한은 `0600`입니다. 파일 저장은 `~/.penguin/dump/<dump-id>/data.csv`와 `meta.json`을 사용합니다. SQLite 기본 경로는 `~/.penguin/dump.sqlite3`이며 설정에서 변경할 수 있습니다. MySQL은 host/port/database/user/password와 TLS mode, 선택적으로 CA 파일을 입력받습니다. 기존 database에 `penguin_dump_sessions`, `penguin_dump_batches`, `penguin_memory_samples_v3` 테이블을 생성할 권한이 필요합니다. SQLite에는 `sqlite3`, MySQL에는 MySQL 8 계열 `mysql` CLI가 PATH에 있어야 합니다.
 
-MySQL 비밀번호는 입력 중 표시하지 않고, `0600` config 파일에 저장합니다. DB 명령에는 비밀번호 대신 권한 제한된 임시 client 설정 파일을 사용하고 종료 시 제거합니다. 기존 DB profile은 과거 기록을 export할 수 있도록 config에 유지합니다. 연결 정보를 변경한 저장소의 과거 기록은 해당 profile 정보를 직접 갱신해야 할 수 있습니다. DB 모드에서도 로컬 `~/.penguin/catalog/`에 기록 ID·대상·행 수 등 목록용 metadata를 보관하므로 저장소가 잠시 오프라인이어도 목록은 볼 수 있습니다. export에는 해당 DB 연결이 필요합니다. 새 memory 기록(v2)은 `penguin_memory_samples`의 실제 숫자 컬럼에 저장합니다. context·Prometheus처럼 세션 동안 고정된 정보는 session metadata에 한 번 저장합니다. health와 기존 v1 기록은 기존 수집 블록 JSON 방식을 유지합니다. CSV export는 해당 기록의 버전에 맞는 파일 저장 형식과 같은 컬럼 구조를 사용합니다.
+MySQL 비밀번호는 입력 중 표시하지 않고, `0600` config 파일에 저장합니다. DB 명령에는 비밀번호 대신 권한 제한된 임시 client 설정 파일을 사용하고 종료 시 제거합니다. 기존 DB profile은 과거 기록을 export할 수 있도록 config에 유지합니다. 연결 정보를 변경한 저장소의 과거 기록은 해당 profile 정보를 직접 갱신해야 할 수 있습니다. DB 모드에서도 로컬 `~/.penguin/catalog/`에 기록 ID·대상·행 수 등 목록용 metadata를 보관하므로 저장소가 잠시 오프라인이어도 목록은 볼 수 있습니다. export에는 해당 DB 연결이 필요합니다. 새 memory 기록(v3)은 `penguin_memory_samples_v3`의 실제 숫자 컬럼과 native JSON으로 저장합니다. context·Prometheus처럼 세션 동안 고정된 정보는 session metadata에 한 번 저장합니다. 기존 v2는 `penguin_memory_samples`, health와 기존 v1 기록은 수집 블록 JSON 방식을 유지합니다. CSV export는 기록 버전에 맞는 컬럼 구조를 사용합니다.
 
-새 memory dump(v2)는 **Tick당 Pod·컨테이너별 한 행**입니다. 같은 수집 주기의 Prometheus 조회와 exec 진단을 합친 뒤 한 번 기록합니다. `captured_at_utc`, `pod`, `container`, `container_id` 같은 대상 컬럼 뒤에 `working_set_bytes`, `rss_bytes`, `heap_used_bytes`, `heap_committed_bytes`, `metaspace_used_bytes`, `direct_buffer_used_bytes`, `nmt_thread_committed_bytes` 등의 숫자 컬럼이 이어집니다. JVM pool과 NMT 영역은 각각의 컬럼으로 나누고 중복 scrape는 이중 합산하지 않습니다. 따라서 같은 Pod·container ID를 시간순으로 정렬해 특정 컬럼의 증감을 바로 비교할 수 있습니다.
+새 memory dump(v3)는 **Tick당 Pod·컨테이너별 한 행**입니다. 같은 수집 주기의 Prometheus 조회와 exec 진단을 합친 뒤 한 번 기록합니다. 기존 v2 컬럼에 `mapping_rss_bytes`, `mapping_anonymous_bytes`, `mapping_file_rss_bytes`, `mapping_rss_delta_bytes`, `nmt_thread_committed_delta_bytes` 등 합계·증감 숫자 컬럼을 추가합니다. `mappings_json`에는 각 매핑의 주소 범위(정밀도를 보존하는 16진수 문자열), 권한, 종류, 파일 basename, RSS/PSS/anonymous/private dirty/swap, 확인된 NMT 영역을 담습니다. 전체 파일 경로는 보존하지 않습니다. 세션 최초 성공 수집을 기준으로 NMT·매핑을 각각 비교하고 `nmt_baseline_at_ms`·`mapping_baseline_at_ms`, Java PID·start ticks를 남깁니다. 미수집·NMT 비활성·detail 미지원은 상태 컬럼과 빈 셀로 구분합니다. JVM pool과 NMT 영역은 각각의 컬럼으로 나누고 중복 scrape는 이중 합산하지 않습니다.
+
+매핑 JSON은 컨테이너당 수천 개 항목이 될 수 있어 dump 용량이 빠르게 늘어납니다. JSON 셀은 Excel의 셀 길이 제한을 넘을 수 있으므로 전체 매핑은 JSON/CSV 파서나 DB로 분석하세요. Python csv는 `csv.field_size_limit(16 * 1024 * 1024)`처럼 큰 필드 허용이 필요할 수 있습니다. 합계 숫자 컬럼은 그대로 스프레드시트에서 비교할 수 있습니다. 기존 v1/v2 dump는 변환하거나 수정하지 않고 기존 형식으로 export합니다.
 
 예를 들어 한 컨테이너의 두 Tick은 다음과 같은 형태입니다(설명용 일부 컬럼).
 
@@ -151,7 +160,7 @@ captured_at_utc,pod,container,working_set_bytes,heap_used_bytes,metaspace_used_b
 
 **health와 이미 저장한 기존 memory dump(v1)의 원본·export 형식은 변경하지 않습니다.** 이들은 기존처럼 시각·대상·metric·value마다 한 행이며, `context + pod + container_id + metric + labels` 기준으로 비교합니다. 메모리 pool은 labels의 `area`·`id`로 구분합니다. 기존 dump를 새 형식으로 자동 변환하거나 수정하지 않습니다.
 
-memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, 수집된 `/proc`·cgroup 숫자, NMT reserved/committed, JVM flags, 스레드 그룹 개수를 저장합니다. health는 전체 앱·노드의 원시 지표, 5분 평균, 용량/limit, 판정 및 임계값을 보존합니다. NMT·추가 진단의 실행 주기는 바꾸지 않습니다. 새 memory는 원래 진단 시각을 `proc_sample_at_ms`·`jcmd_sample_at_ms`, Prometheus 평가 시각을 `prometheus_evaluation_at_ms`로 구분합니다. 기존 형식은 `sample_at_ms`·`evaluation_at_ms`를 유지합니다. 평가 시각은 실제 scrape 시각과 다를 수 있으며, scrape 시각을 제공하는 `health_*_ts` 지표도 함께 보존합니다.
+memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, 수집된 `/proc`·cgroup 숫자, NMT reserved/committed, JVM flags, 스레드 그룹 개수를 저장합니다. health는 전체 앱·노드의 원시 지표, 5분 평균, 용량/limit, 판정 및 임계값을 보존합니다. NMT·매핑 RSS는 매 갱신 수집하고 JVM flags·스레드 목록은 최초/추가 진단 시 수집합니다. 새 memory는 원래 진단 시각을 `proc_sample_at_ms`·`jcmd_sample_at_ms`, Prometheus 평가 시각을 `prometheus_evaluation_at_ms`로 구분합니다. 기존 형식은 `sample_at_ms`·`evaluation_at_ms`를 유지합니다. 평가 시각은 실제 scrape 시각과 다를 수 있으며, scrape 시각을 제공하는 `health_*_ts` 지표도 함께 보존합니다.
 
 누락 값은 새 memory의 해당 metric 컬럼(기존 형식은 `value`)을 비워 두며 미정 JVM max(-1)도 정상 용량으로 해석하지 않습니다. 새 형식은 `metric_status_json`에 누락·오류 분류를 기록하고 행 전체의 `status`로 부분 수집 여부를 표시합니다. 기존 형식의 조회/exec 오류는 `collection_error` 행으로 기록합니다. 비밀번호·프로세스 환경변수·스택 전문·원본 전송 오류 문자열은 dump에 저장하지 않습니다. CSV 텍스트 필드의 수식 시작 문자는 스프레드시트에서 실행되지 않도록 보호합니다.
 

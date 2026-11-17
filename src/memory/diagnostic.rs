@@ -20,6 +20,16 @@ for f in /proc/[0-9]*/comm; do
 done
 if [ -z "$pid" ]; then pid=1; fi
 printf 'PID %s\n' "$pid"
+uid=""; gid=""
+while IFS= read -r line; do
+  case "$line" in Uid:*) set -- $line; uid=$3;; Gid:*) set -- $line; gid=$3;; esac
+done < "/proc/$pid/status"
+IFS= read -r statline < "/proc/$pid/stat"
+rest=${statline##*) }; set -f; set -- $rest
+if [ "$#" -ge 20 ] && [ -n "$uid" ] && [ -n "$gid" ]; then
+  shift 19
+  printf 'IDENTITY %s %s %s %s\n' "$pid" "$uid" "$gid" "$1"
+fi
 printf '%s\n' '---STATUS---'
 cat "/proc/$pid/status" 2>/dev/null || printf '%s\n' 'STATUS_UNAVAILABLE'
 printf '%s\n' '---SMAPS---'
@@ -129,6 +139,9 @@ fn section<'a>(source: &'a str, name: &str) -> &'a str {
 pub fn parse(source: &str, deep: bool) -> Diagnostics {
     let mut light = vec![];
     if let Some(line) = source.lines().find(|l| l.starts_with("PID ")) {
+        light.push(line.to_string());
+    }
+    if let Some(line) = source.lines().find(|l| l.starts_with("IDENTITY ")) {
         light.push(line.to_string());
     }
     for name in ["STATUS", "SMAPS"] {
@@ -256,6 +269,7 @@ pub fn parse(source: &str, deep: bool) -> Diagnostics {
         deep: details,
         deep_at: deep.then(SystemTime::now),
         error: None,
+        native: None,
     }
 }
 

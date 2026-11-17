@@ -137,7 +137,11 @@ const FLAGS: &[&str] = &[
     "CICompilerCount",
 ];
 
+#[cfg(test)]
 pub fn columns() -> Vec<String> {
+    columns_for(2)
+}
+pub fn columns_for(version: u32) -> Vec<String> {
     let mut result: Vec<String> = BASE.iter().map(|s| s.to_string()).collect();
     for pool in POOLS {
         for size in ["used", "committed", "max"] {
@@ -159,6 +163,14 @@ pub fn columns() -> Vec<String> {
             }
         )
     }));
+    if version >= 3 {
+        result.extend(crate::memory::native::COLUMNS.iter().map(|s| s.to_string()));
+        for area in NMT {
+            for size in ["reserved", "committed"] {
+                result.push(format!("nmt_{area}_{size}_delta_bytes"));
+            }
+        }
+    }
     result
 }
 
@@ -178,6 +190,8 @@ pub struct Row {
     pub metrics: BTreeMap<String, f64>,
     pub metric_status: BTreeMap<String, String>,
     pub extras: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<crate::memory::native::Snapshot>,
 }
 
 fn slug(text: &str) -> String {
@@ -212,6 +226,9 @@ fn label<'a>(p: &'a Point, k: &str) -> &'a str {
 
 /// Sum distinct pools, but deduplicate identical scrape jobs before summing.
 fn names(p: &Point) -> Vec<String> {
+    if p.source == "smaps_mappings" {
+        return vec![p.metric.clone()];
+    }
     let simple = match p.metric.as_str() {
         "container_memory_working_set_bytes" => "working_set_bytes",
         "container_memory_rss" => "rss_bytes",
@@ -398,7 +415,7 @@ pub fn rows(scope: &Scope, batch: &Batch) -> Vec<Row> {
             batch.points.iter().collect(),
         );
     }
-    let allowed: BTreeSet<_> = columns().into_iter().collect();
+    let allowed: BTreeSet<_> = columns_for(3).into_iter().collect();
     let mut result = vec![];
     for ((namespace, pod, container, container_id), points) in groups {
         let mut instances = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
@@ -423,6 +440,27 @@ pub fn rows(scope: &Scope, batch: &Batch) -> Vec<Row> {
         };
         let mut distinct = BTreeMap::<String, &Point>::new();
         for p in points {
+            if p.metric == "native_snapshot" {
+                row.native = p
+                    .labels
+                    .get("json")
+                    .and_then(|s| serde_json::from_str(s).ok());
+                if let Some(native) = &row.native {
+                    if native.nmt_status != "ok" {
+                        row.metric_status
+                            .insert("nmt".into(), native.nmt_status.clone());
+                    }
+                    if native.smaps_status != "ok" {
+                        row.metric_status
+                            .insert("smaps".into(), native.smaps_status.clone());
+                    }
+                    row.metric_status.insert(
+                        "nmt_mapping_attribution".into(),
+                        native.attribution_status.clone(),
+                    );
+                }
+                continue;
+            }
             if row.node.is_empty() {
                 row.node = p.node.clone();
             }
@@ -540,6 +578,10 @@ pub fn rows(scope: &Scope, batch: &Batch) -> Vec<Row> {
             .into();
         } else if row.runtime_scope.starts_with("ambiguous")
             || row
+                .native
+                .as_ref()
+                .is_some_and(|n| n.nmt_status != "ok" || n.smaps_status != "ok")
+            || row
                 .metrics
                 .get("collection_warning_count")
                 .is_some_and(|v| *v > 0.0)
@@ -551,7 +593,24 @@ pub fn rows(scope: &Scope, batch: &Batch) -> Vec<Row> {
     result
 }
 
+#[cfg(test)]
 pub fn header() -> String {
+    header_for(2)
+}
+const NATIVE_FIELDS: &[&str] = &[
+    "native_sample_at_ms",
+    "native_finished_at_ms",
+    "nmt_baseline_at_ms",
+    "mapping_baseline_at_ms",
+    "nmt_status",
+    "smaps_status",
+    "nmt_mapping_attribution",
+    "debug_container",
+    "java_pid",
+    "java_process_start_ticks",
+    "mappings_json",
+];
+pub fn header_for(version: u32) -> String {
     let mut fields: Vec<String> = [
         "dump_id",
         "tick",
@@ -574,12 +633,19 @@ pub fn header() -> String {
     .into_iter()
     .map(String::from)
     .collect();
-    fields.extend(columns());
+    fields.extend(columns_for(version));
     fields.extend(["metric_status_json".into(), "extra_metrics_json".into()]);
+    if version >= 3 {
+        fields.extend(NATIVE_FIELDS.iter().map(|s| s.to_string()));
+    }
     model::csv_row(&fields)
 }
+#[cfg(test)]
 pub fn csv(id: &str, tick: u64, scope: &Scope, at: u64, rows: &[Row]) -> String {
-    let columns = columns();
+    csv_for(2, id, tick, scope, at, rows)
+}
+pub fn csv_for(version: u32, id: &str, tick: u64, scope: &Scope, at: u64, rows: &[Row]) -> String {
+    let columns = columns_for(version);
     rows.iter()
         .map(|r| {
             let mut fields = vec![
@@ -614,6 +680,37 @@ pub fn csv(id: &str, tick: u64, scope: &Scope, at: u64, rows: &[Row]) -> String 
             );
             fields.push(serde_json::to_string(&r.metric_status).unwrap_or_default());
             fields.push(serde_json::to_string(&r.extras).unwrap_or_default());
+            if version >= 3 {
+                if let Some(n) = &r.native {
+                    fields.extend([
+                        n.sampled_at_ms.to_string(),
+                        n.finished_at_ms.to_string(),
+                        n.nmt_baseline_at_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        n.mapping_baseline_at_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        n.nmt_status.clone(),
+                        n.smaps_status.clone(),
+                        n.attribution_status.clone(),
+                        n.debug_container.clone(),
+                        if n.pid > 0 {
+                            n.pid.to_string()
+                        } else {
+                            String::new()
+                        },
+                        if n.process_start_ticks > 0 {
+                            n.process_start_ticks.to_string()
+                        } else {
+                            String::new()
+                        },
+                        serde_json::to_string(&n.mappings).unwrap_or_default(),
+                    ]);
+                } else {
+                    fields.extend(NATIVE_FIELDS.iter().map(|_| String::new()));
+                }
+            }
             model::csv_row(&fields)
         })
         .collect()
@@ -632,7 +729,14 @@ pub const SQL_TEXT: &[&str] = &[
     "runtime_scope",
 ];
 pub const SQL_TIME: &[&str] = &["evaluation_at_ms", "proc_sample_at_ms", "jcmd_sample_at_ms"];
-pub fn sql_schema() -> String {
+fn table(version: u32) -> &'static str {
+    if version >= 3 {
+        "penguin_memory_samples_v3"
+    } else {
+        "penguin_memory_samples"
+    }
+}
+pub fn sql_schema_for(version: u32) -> String {
     let mut definitions = vec![
         "session_id VARCHAR(100) NOT NULL".into(),
         "seq BIGINT NOT NULL".into(),
@@ -641,26 +745,35 @@ pub fn sql_schema() -> String {
     ];
     definitions.extend(SQL_TEXT.iter().map(|c| format!("{c} TEXT NOT NULL")));
     definitions.extend(SQL_TIME.iter().map(|c| format!("{c} BIGINT NULL")));
-    definitions.extend(columns().iter().map(|c| format!("{c} DOUBLE NULL")));
+    definitions.extend(
+        columns_for(version)
+            .iter()
+            .map(|c| format!("{c} DOUBLE NULL")),
+    );
+    if version >= 3 {
+        definitions.push("native_json LONGTEXT NOT NULL".into());
+    }
     definitions.extend([
         "metric_status_json LONGTEXT NOT NULL".into(),
         "extras_json LONGTEXT NOT NULL".into(),
         "PRIMARY KEY(session_id,seq,row_index)".into(),
     ]);
     format!(
-        "CREATE TABLE IF NOT EXISTS penguin_memory_samples ({});",
+        "CREATE TABLE IF NOT EXISTS {} ({});",
+        table(version),
         definitions.join(",")
     )
 }
 
-pub fn sql_insert(
+pub fn sql_insert_for(
+    version: u32,
     id: &str,
     tick: u64,
     at: u64,
     rows: &[Row],
     literal: impl Fn(&str) -> String,
 ) -> String {
-    let metrics = columns();
+    let metrics = columns_for(version);
     let mut columns = vec![
         "session_id".to_string(),
         "seq".into(),
@@ -671,6 +784,9 @@ pub fn sql_insert(
     columns.extend(SQL_TIME.iter().map(|s| s.to_string()));
     columns.extend(metrics.clone());
     columns.extend(["metric_status_json".into(), "extras_json".into()]);
+    if version >= 3 {
+        columns.push("native_json".into());
+    }
     let values: Vec<_> = rows
         .iter()
         .enumerate()
@@ -712,22 +828,41 @@ pub fn sql_insert(
             values.push(literal(
                 &serde_json::to_string(&r.extras).unwrap_or_default(),
             ));
+            if version >= 3 {
+                values.push(literal(
+                    &serde_json::to_string(&r.native).unwrap_or_default(),
+                ));
+            }
             format!("({})", values.join(","))
         })
         .collect();
     format!(
-        "INSERT INTO penguin_memory_samples({}) VALUES {};",
+        "INSERT INTO {}({}) VALUES {};",
+        table(version),
         columns.join(","),
         values.join(",")
     )
 }
-pub fn sql_select(id: &str, tick: u64, literal: impl Fn(&str) -> String) -> String {
+pub fn sql_select_for(
+    version: u32,
+    id: &str,
+    tick: u64,
+    literal: impl Fn(&str) -> String,
+) -> String {
     let mut fields = vec!["captured_at_ms".to_string()];
     fields.extend(SQL_TEXT.iter().map(|c| format!("HEX({c})")));
     fields.extend(SQL_TIME.iter().map(|c| c.to_string()));
-    fields.extend(columns());
+    fields.extend(columns_for(version));
     fields.extend(["HEX(metric_status_json)".into(), "HEX(extras_json)".into()]);
-    format!("SELECT {} FROM penguin_memory_samples WHERE session_id={} AND seq={tick} ORDER BY row_index;",fields.join(","),literal(id))
+    if version >= 3 {
+        fields.push("HEX(native_json)".into());
+    }
+    format!(
+        "SELECT {} FROM {} WHERE session_id={} AND seq={tick} ORDER BY row_index;",
+        fields.join(","),
+        table(version),
+        literal(id)
+    )
 }
 
 #[cfg(test)]

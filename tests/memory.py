@@ -98,7 +98,7 @@ class Session:
         if extra_env: env.update(extra_env(self.root) if callable(extra_env) else extra_env)
         self.environment = env
         self.cwd = self.root if temporary_cwd else None
-        self.process = subprocess.Popen([str(PENGUIN), *(command or ["k8s", "memory"])], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, cwd=self.cwd)
+        self.process = subprocess.Popen([str(PENGUIN), *(command or ["k8s", "memory", "--no-debug-container"])], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, cwd=self.cwd)
         self.data = bytearray()
 
     def save(self):
