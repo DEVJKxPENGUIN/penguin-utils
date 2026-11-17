@@ -153,7 +153,7 @@ class Session:
         if b"idle-app" in self.data:
             raise AssertionError("Unmonitored workload was shown")
         self.send(b"\r")
-        self.wait(lambda: self.contains("2766.0 MiB"))
+        self.wait(lambda: self.contains("2.70 GiB") or self.contains("2766.0 MiB"))
         self.wait(lambda: any("exec" in c for c in self.calls()))
         self.pump(0.4)
 
@@ -172,11 +172,28 @@ class Session:
 
 
 class MemoryTests(unittest.TestCase):
+    def test_summary_hides_raw_details_and_number_keys_open_them(self):
+        s=Session()
+        try:
+            s.enter_detail()
+            self.assertTrue(s.contains("Anonymous"))
+            self.assertTrue(s.contains("GC live / Direct"))
+            self.assertFalse(s.contains("http-nio-#-exec-#"))
+            self.assertFalse(s.contains("ThreadStackSize"))
+            before=len([c for c in s.calls()if "exec"in c])
+            s.send(b"2");s.send(b"3");s.send(b"4");s.send(b"\x1b[F")
+            s.wait(lambda:s.contains("http-nio-#-exec-#"))
+            self.assertEqual(len([c for c in s.calls()if "exec"in c]),before)
+            s.send(b"1")
+        finally:status,_,restored=s.close()
+        self.assertEqual(status,0);self.assertTrue(restored)
+
     def test_scrolling_kb_diagnostics_repaints_the_physical_screen(self):
         fixture=FIXTURE.replace("Native memory tracking is not enabled", "Total: reserved=2048KB, committed=1024KB\\n- Class (reserved=512KB, committed=256KB)").replace("VmRSS: 2750000", "VmRSS:\\t2750000")
         s=Session(fixture=fixture,rows=24,columns=80)
         try:
             s.enter_detail()
+            s.send(b"4")
             before=s.data.count(b"\x1b[2J")
             for keys in [b"\x1b[F",b"\x1b[H",b"\x1b[6~",b"\x1b[5~",b"j",b"k"]:
                 s.send(keys)
@@ -200,6 +217,7 @@ class MemoryTests(unittest.TestCase):
             s.wait(lambda: len(s.snapshots()) > before)
             before = len(s.snapshots())
             s.wait(lambda: len(s.snapshots()) > before, timeout=9)  # Automatic 5s refresh.
+            s.send(b"4")
             s.send(b"\x1b[F")  # End: expose exec/NMT/thread groups.
             s.wait(lambda: s.contains("http-nio-#-exec-#"))
             before = len([c for c in s.calls() if "exec" in c and "VM.native_memory" in c[-1]])
@@ -226,9 +244,10 @@ class MemoryTests(unittest.TestCase):
             s.wait(lambda: b"memory-app" in s.data)
             self.assertNotIn(b"idle-app", s.data)
             s.send(b"\r")
-            s.wait(lambda: s.contains("2766.0 MiB"))
+            s.wait(lambda: s.contains("2.70 GiB") or s.contains("2766.0 MiB"))
             s.wait(lambda: any("exec" in c for c in s.calls()))
             s.pump(0.5)
+            s.send(b"4")
             s.send(b"\x1b[F")
             s.wait(lambda: s.contains("Upgrade request required"))
         finally:

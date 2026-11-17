@@ -29,6 +29,27 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[path = "summary.rs"]
+mod summary;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    Summary,
+    Nmt,
+    Mappings,
+    All,
+}
+impl DetailTab {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Summary => "1 요약",
+            Self::Nmt => "2 NMT",
+            Self::Mappings => "3 매핑 RSS",
+            Self::All => "4 전체 수치",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Clusters,
@@ -216,6 +237,8 @@ struct Model {
     dump_tick_snapshot: bool,
     dump_tick_error: Option<String>,
     native: Arc<Mutex<debug::Collector>>,
+    detail_tab: DetailTab,
+    focus: usize,
 }
 impl Model {
     fn new(args: &MemoryArgs) -> Self {
@@ -257,6 +280,8 @@ impl Model {
                 image: String::new(),
                 enabled: false,
             }))),
+            detail_tab: DetailTab::Summary,
+            focus: 0,
         }
     }
     fn labels(&self) -> Vec<String> {
@@ -305,6 +330,10 @@ impl Model {
         self.scroll = 0;
         self.error = None;
         self.notices.clear();
+        if stage == Stage::Detail {
+            self.detail_tab = DetailTab::Summary;
+            self.focus = 0;
+        }
     }
     fn refresh(&mut self, deep: bool) {
         if self.job.is_some() || self.policy_stopped {
@@ -658,6 +687,27 @@ pub fn run(cancel: Arc<AtomicBool>, args: MemoryArgs) -> Result<()> {
             }
             KeyCode::Char('r') => model.refresh(false),
             KeyCode::Char('D') if model.stage == Stage::Detail => model.refresh(true),
+            KeyCode::Char(c @ '1'..='4') if model.stage == Stage::Detail => {
+                model.detail_tab = match c {
+                    '1' => DetailTab::Summary,
+                    '2' => DetailTab::Nmt,
+                    '3' => DetailTab::Mappings,
+                    _ => DetailTab::All,
+                };
+                model.scroll = 0;
+            }
+            KeyCode::Tab | KeyCode::BackTab if model.stage == Stage::Detail => {
+                let count = summary::targets(&model).len();
+                if count > 0 {
+                    let step = if key.code == KeyCode::BackTab {
+                        count - 1
+                    } else {
+                        1
+                    };
+                    model.focus = (model.focus + step) % count;
+                    model.scroll = 0;
+                }
+            }
             KeyCode::Char('d') if model.stage == Stage::Detail => {
                 // Commit an in-flight partial tick before stopping. Starting in
                 // the middle of a refresh waits for Done instead of splitting it.
@@ -717,9 +767,9 @@ fn render_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     model: &mut Model,
     elapsed: Duration,
-    previous: &mut Option<(Stage, u16)>,
+    previous: &mut Option<(Stage, u16, DetailTab, usize)>,
 ) -> Result<()> {
-    let view = (model.stage, model.scroll);
+    let view = (model.stage, model.scroll, model.detail_tab, model.focus);
     if *previous != Some(view) {
         // Erase the physical terminal and invalidate Ratatui's previous buffer
         // when moving the viewport. A logical Clear widget alone does not erase
@@ -728,7 +778,7 @@ fn render_frame<B: Backend>(
     }
     terminal.draw(|frame| draw(frame, model, elapsed))?;
     // draw() clamps the scroll position after wrapping to the current width.
-    *previous = Some((model.stage, model.scroll));
+    *previous = Some((model.stage, model.scroll, model.detail_tab, model.focus));
     Ok(())
 }
 
@@ -738,7 +788,11 @@ fn draw(f: &mut ratatui::Frame<'_>, m: &mut Model, elapsed: Duration) {
     let areas = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(if detail && !compact { 4 } else { 0 }),
+        Constraint::Length(if detail && !compact && m.detail_tab == DetailTab::All {
+            4
+        } else {
+            0
+        }),
         Constraint::Length(if compact { 2 } else { 4 }),
     ])
     .split(f.area());
@@ -775,25 +829,34 @@ fn draw(f: &mut ratatui::Frame<'_>, m: &mut Model, elapsed: Duration) {
         areas[0],
     );
     if detail {
-        let lines = detail_lines(m);
-        // Clamp by rendered line count so small terminals and End do not leave a blank screen.
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let count = paragraph.line_count(areas[1].width.saturating_sub(2));
-        m.scroll = m.scroll.min(
-            count
-                .saturating_sub(areas[1].height.saturating_sub(2) as usize)
-                .min(u16::MAX as usize) as u16,
-        );
-        f.render_widget(
-            paragraph.scroll((m.scroll, 0)).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("메모리 현황 · 미수집은 — · ↑↓/PgUp/PgDn 스크롤"),
-            ),
-            areas[1],
-        );
+        if m.detail_tab == DetailTab::Summary {
+            summary::draw(f, m, areas[1]);
+        } else {
+            let lines = match m.detail_tab {
+                DetailTab::Nmt => summary::nmt_lines(m),
+                DetailTab::Mappings => summary::mapping_lines(m),
+                _ => detail_lines(m),
+            };
+            // Clamp by rendered line count so small terminals and End do not leave a blank screen.
+            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let count = paragraph.line_count(areas[1].width.saturating_sub(2));
+            m.scroll = m.scroll.min(
+                count
+                    .saturating_sub(areas[1].height.saturating_sub(2) as usize)
+                    .min(u16::MAX as usize) as u16,
+            );
+            f.render_widget(
+                paragraph.scroll((m.scroll, 0)).block(
+                    Block::default().borders(Borders::ALL).title(format!(
+                        "{} · 1 요약 / 2 NMT / 3 매핑 / 4 전체 · Tab 대상",
+                        m.detail_tab.title()
+                    )),
+                ),
+                areas[1],
+            );
+        }
         let history: Vec<_> = m.history.iter().copied().collect();
-        if !compact {
+        if !compact && m.detail_tab == DetailTab::All {
             f.render_widget(
                 Sparkline::default()
                     .block(Block::default().borders(Borders::ALL).title(
@@ -856,7 +919,7 @@ fn draw(f: &mut ratatui::Frame<'_>, m: &mut Model, elapsed: Duration) {
         "로컬 kubeconfig의 context와 namespace 설정을 변경하지 않습니다".into()
     };
     let keys = if detail {
-        "r 갱신 · D NMT/스레드 재진단 · d dump 시작/중지 · Esc 이전 · q 종료"
+        "Tab 대상 · ↑↓ 스크롤 · r 갱신 · D 추가 진단 · d dump · Esc 이전 · q 종료"
     } else {
         "Enter 선택 · / 검색 · r 재조회 · Esc 이전 · q 종료"
     };
@@ -1418,6 +1481,7 @@ mod tests {
     fn diagnostic_model() -> Model {
         let mut model = Model::empty(false);
         model.stage = Stage::Detail;
+        model.detail_tab = DetailTab::All;
         model.context = "ctx".into();
         model.namespace = "default".into();
         let future = SystemTime::now() + Duration::from_secs(3600);
@@ -1455,6 +1519,152 @@ mod tests {
             }],
         });
         model
+    }
+    fn dashboard_model() -> Model {
+        let mut m = diagnostic_model();
+        m.detail_tab = DetailTab::Summary;
+        let p = &mut m.snapshot.as_mut().unwrap().pods[0];
+        p.name = "evian-web-deployment-abcde".into();
+        p.samples = vec![
+            sample(
+                "container_memory_working_set_bytes",
+                &[("container", "web")],
+                2766.0 * 1048576.0,
+            ),
+            sample(
+                "jvm_memory_used_bytes",
+                &[("area", "heap"), ("id", "G1 Old Gen")],
+                400.0 * 1048576.0,
+            ),
+            sample(
+                "jvm_memory_committed_bytes",
+                &[("area", "heap"), ("id", "G1 Old Gen")],
+                1073741824.0,
+            ),
+            sample(
+                "jvm_memory_used_bytes",
+                &[("area", "nonheap"), ("id", "Metaspace")],
+                200.0 * 1048576.0,
+            ),
+            sample(
+                "jvm_buffer_memory_used_bytes",
+                &[("id", "direct")],
+                12.5 * 1048576.0,
+            ),
+            sample("jvm_gc_live_data_size_bytes", &[], 195.0 * 1048576.0),
+            sample("system_cpu_count", &[], 48.0),
+        ];
+        let c = &mut p.containers[0];
+        c.diagnostics.error = None;
+        let now = crate::memory::native::millis();
+        c.diagnostics.native = Some(crate::memory::native::Snapshot {
+            sampled_at_ms: now,
+            finished_at_ms: now,
+            nmt_baseline_at_ms: Some(now - 600000),
+            mapping_baseline_at_ms: Some(now - 600000),
+            nmt_status: "ok".into(),
+            smaps_status: "ok".into(),
+            attribution_status: "nmt_detail_unavailable".into(),
+            metrics: BTreeMap::from([
+                ("mapping_rss_bytes".into(), 2600.0 * 1048576.0),
+                ("mapping_anonymous_bytes".into(), 2500.0 * 1048576.0),
+                ("mapping_rss_delta_bytes".into(), 85.5 * 1048576.0),
+                ("mapping_anonymous_delta_bytes".into(), 85.4 * 1048576.0),
+            ]),
+            nmt: BTreeMap::from([
+                (
+                    "total".into(),
+                    crate::memory::native::Allocation {
+                        reserved_bytes: 3 * 1073741824,
+                        committed_bytes: 1600 * 1048576,
+                        committed_delta_bytes: Some(2 * 1048576),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "thread".into(),
+                    crate::memory::native::Allocation {
+                        reserved_bytes: 600 * 1048576,
+                        committed_bytes: 72 * 1048576,
+                        committed_delta_bytes: Some(1048576),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            mappings: vec![crate::memory::native::Mapping {
+                start: "1234abcd0000".into(),
+                end: "1234abdd0000".into(),
+                rss_bytes: 1048576,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut second = p.clone();
+        second.name = "evian-web-deployment-fghij".into();
+        second.containers[0].id = "containerd://two".into();
+        m.snapshot.as_mut().unwrap().pods.push(second);
+        m
+    }
+    #[test]
+    fn summary_fits_a_normal_terminal_and_view_changes_preserve_dump() {
+        use ratatui::backend::TestBackend;
+        let mut model = dashboard_model();
+        let capture = |m: &Model| {
+            serde_json::to_value(crate::dump::capture::memory(
+                &m.scope(),
+                m.snapshot.as_ref().unwrap(),
+            ))
+            .unwrap()
+        };
+        let before = capture(&model);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut previous = None;
+        render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+        let text = terminal.backend().to_string();
+        for expected in [
+            "abcde",
+            "fghij",
+            "2.70 GiB",
+            "90.0%",
+            "400.0 MiB",
+            "12.5 MiB",
+            "195.0 MiB",
+            "200.0 MiB",
+            "+85.5 MiB",
+            "48",
+            "Metaspace",
+            "NMT",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(!text.contains("1234abcd0000"));
+        assert!(!text.contains("reserved="));
+        for tab in [
+            DetailTab::Nmt,
+            DetailTab::Mappings,
+            DetailTab::All,
+            DetailTab::Summary,
+        ] {
+            model.detail_tab = tab;
+            model.focus = 1;
+            render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+            assert_eq!(capture(&model), before);
+        }
+        for (w, h) in [(30, 10), (40, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut previous = None;
+            for tab in [
+                DetailTab::Summary,
+                DetailTab::Nmt,
+                DetailTab::Mappings,
+                DetailTab::All,
+            ] {
+                model.detail_tab = tab;
+                model.scroll = u16::MAX;
+                render_frame(&mut terminal, &mut model, Duration::ZERO, &mut previous).unwrap();
+                assert!(!terminal.backend().to_string().is_empty());
+            }
+        }
     }
     #[test]
     fn detail_lines_have_explicit_width_and_no_embedded_controls() {

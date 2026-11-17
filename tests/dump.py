@@ -166,7 +166,7 @@ class DumpTests(unittest.TestCase):
         try:
             s.enter_detail()
             s.wait(lambda: s.contains("dump 오류"))
-            self.assertTrue(s.contains("2766.0MiB"))
+            self.assertTrue(s.contains("2.70GiB") or s.contains("2766.0MiB"))
         finally:
             status, _, restored = s.close()
         self.assertEqual(status, 1)

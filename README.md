@@ -58,7 +58,11 @@ Prometheus는 클러스터 전체 Service에서 이름·라벨이 `prometheus`�
 
 앱 목록에는 **현재 소유 Pod의 메모리 지표가 선택한 Prometheus에 존재하는 Deployment/Rollout만** 나옵니다. cAdvisor 컨테이너 메모리만 수집되는 앱도 대상이며, JVM 등 런타임 지표는 수집되는 항목만 표시합니다. workload UID → ReplicaSet 소유 관계 → Pod를 따라가므로 stable/canary Pod를 함께 확인하며, 같은 라벨의 무관한 Pod는 포함하지 않습니다. 0 replica 앱은 표시하지 않습니다.
 
-상세 화면은 다음을 보여줍니다.
+앱 선택 후 기본 화면은 **요약**입니다. 위쪽 표에서 모든 Pod·컨테이너의 working set/limit, RSS와 기준 대비 RSS 증감을 비교하고, 아래에서는 선택 대상의 RSS·anonymous 증감, heap 사용/확보, GC live·Direct Buffer, Metaspace·Code Cache, NMT 확보량, 스레드·JVM CPU와 CPU request/limit을 함께 봅니다. NMT committed 증가 상위 영역과 진단 상태·기준 경과 시간도 표시합니다. 미수집은 `—`이며 NMT 확보량을 RSS나 누수량으로 간주하지 않습니다.
+
+`1` 요약, `2` NMT 영역별 표(증가량 순), `3` 매핑 RSS 합계·상위 매핑, `4` 기존 전체 수치로 전환합니다. `Tab`/`Shift-Tab`은 요약·NMT·매핑 보기의 대상 컨테이너를 바꿉니다. 80×24에서 두 컨테이너 요약을 한 화면에 표시하며 작은 터미널은 스크롤로 확인합니다. 화면 보기·대상 선택은 수집 대상이나 dump 항목을 변경하지 않습니다. 원시 진단·긴 주소·JVM flags 등은 전체 보기에서 확인할 수 있습니다.
+
+전체 보기와 진단에는 다음 정보가 포함됩니다.
 
 - Pod·컨테이너별 request/limit, working set/limit 비율, RSS, usage, 파일 캐시, swap, OS 스레드·프로세스, 누적 OOM 지표, 재시작 횟수
 - JVM heap/non-heap의 used/committed/max와 pool별 Metaspace·Class Space·Code Cache, direct/mapped buffer, Java 스레드 상태, JVM 인식 CPU, GC 지표
@@ -78,6 +82,8 @@ NMT summary만 켜져 있어도 영역별 총량·증감과 매핑별 RSS를 함
 | --- | --- |
 | `↑` / `↓`, `j` / `k` | 목록 선택 또는 상세 스크롤 |
 | `Enter` | 선택 |
+| `1` / `2` / `3` / `4` | 상세 화면의 요약 / NMT / 매핑 RSS / 전체 수치 |
+| `Tab` / `Shift-Tab` | 요약·NMT·매핑 보기의 다음 / 이전 컨테이너 |
 | `/` | 목록 검색 (`Enter` 검색 종료, `Esc` 검색 해제) |
 | `r` | 즉시 다시 조회 (진행 중이면 중복 요청 생략) |
 | `D` | 상세 화면에서 NMT·스레드까지 다시 진단 |
