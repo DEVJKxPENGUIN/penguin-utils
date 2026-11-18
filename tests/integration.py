@@ -3,6 +3,7 @@
 Run after `cargo build`: python3 tests/integration.py
 No enterprise network requests or cluster mutations are made.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,12 +21,19 @@ FIXTURE = r'''#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 a=sys.argv[1:]; tool=pathlib.Path(sys.argv[0]).name
 root=pathlib.Path(os.environ["PENGUIN_FIXTURE"])
-cfg=json.loads((root/"fixture.json").read_text()); env=cfg["environment"]; project=cfg["project"]
+cfg=json.loads((root/"fixture.json").read_text()); env=os.environ.get("PENGUIN_DEPLOY_ENV",cfg["environment"]); project=cfg["project"]
 real=cfg["git"]; bare=str(root/"remote.git"); branch="branch_"+env
 def emit(v): print(json.dumps(v)); sys.exit(0)
 def sha(): return subprocess.check_output([real,"--git-dir",bare,"rev-parse",branch],text=True).strip()
 with (root/"calls.jsonl").open("a") as f: f.write(json.dumps([tool,a])+"\n")
 if tool=="git":
+    if "fetch" in a and cfg.get("concurrent_fetch"):
+        (root/("fetching-"+env)).touch()
+        until=time.monotonic()+10
+        while not all((root/("fetching-"+e)).exists() for e in ("sandbox","beta")):
+            if time.monotonic()>until:
+                print("other environment never reached fetch",file=sys.stderr);sys.exit(1)
+            time.sleep(0.05)
     if "merge" in a and cfg.get("slow_merge"):
         (root/"merging").touch(); time.sleep(30)
     if "push" in a and cfg.get("reject_push"):
@@ -133,6 +141,68 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn("push 검증 완료", result.stdout)
                 self.assertIn("2/2 앱 준비", result.stdout)
                 self.assert_clean()
+
+    def test_sandbox_and_beta_deploy_concurrently(self):
+        subprocess.run([GIT, "--git-dir", str(self.root / "remote.git"), "branch", "branch_beta", self.base], check=True)
+        self.cfg["concurrent_fetch"] = True
+        env = self.environment()
+        processes = []
+        try:
+            for target in ("sandbox", "beta"):
+                processes.append(subprocess.Popen(
+                    [str(PENGUIN), "deploy", target, "--plain", "--poll-interval", "1", "--timeout", "10"],
+                    cwd=self.repo, env=dict(env, PENGUIN_DEPLOY_ENV=target),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for process in processes:
+                out, err = process.communicate(timeout=35)
+                self.assertEqual(process.returncode, 0, out + err)
+            for target in ("sandbox", "beta"):
+                self.cfg["environment"] = target
+                self.assertEqual(self.git("show", "-s", "--format=%P", self.remote_sha()), self.base + " " + self.feature)
+            self.assert_clean()
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
+
+    def test_sandbox_lock_allows_beta_but_rejects_another_sandbox(self):
+        subprocess.run([GIT, "--git-dir", str(self.root / "remote.git"), "branch", "branch_beta", self.base], check=True)
+        with (self.repo / ".git/penguin-deploy-sandbox.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_penguin()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("penguin deploy sandbox가 실행 중", result.stdout + result.stderr)
+            self.assertFalse(any(t != "git" or any(cmd in a for cmd in ("fetch", "merge", "push")) for t, a in self.calls()))
+            self.cfg["environment"] = "beta"
+            result = self.run_penguin()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git("show", "-s", "--format=%P", self.remote_sha()), self.base + " " + self.feature)
+        self.assert_clean()
+
+    def test_deploy_preserves_staged_unstaged_and_untracked_changes(self):
+        (self.repo / "file").write_text("staged local change\n")
+        (self.repo / "staged-only").write_text("staged new file\n")
+        self.git("add", "file", "staged-only")
+        (self.repo / "file").write_text("unstaged local change\n")
+        (self.repo / "untracked").write_text("untracked local file\n")
+        before = [self.git(*args) for args in [
+            ("status", "--porcelain"), ("diff", "--binary"), ("diff", "--cached", "--binary")]]
+        result = self.run_penguin()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        merged = self.remote_sha()
+        self.assertEqual(self.git("show", "-s", "--format=%P", merged), self.base + " " + self.feature)
+        self.assertEqual(self.git("show", merged + ":file"), "feature")
+        self.assertEqual(self.git("ls-tree", "--name-only", merged), "file")
+        after = [self.git(*args) for args in [
+            ("status", "--porcelain"), ("diff", "--binary"), ("diff", "--cached", "--binary")]]
+        self.assertEqual(after, before)
+        self.assertEqual((self.repo / "file").read_text(), "unstaged local change\n")
+        self.assertEqual((self.repo / "staged-only").read_text(), "staged new file\n")
+        self.assertEqual((self.repo / "untracked").read_text(), "untracked local file\n")
+        self.assertEqual(self.git("branch", "--show-current"), "feature/test")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.feature)
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
 
     def test_conflict_stops_before_push(self):
         self.git("checkout", "branch_sandbox")

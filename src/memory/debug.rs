@@ -15,10 +15,13 @@ use std::{
 const KEEPALIVE: &str = r#"umask 077
 mkdir -p /tmp/penguin-memory-debug || exit 1
 date +%s > /tmp/penguin-memory-debug/lease
+last=$(date +%s)
 while [ ! -f /tmp/penguin-memory-debug/stop ]; do
-  IFS= read -r last < /tmp/penguin-memory-debug/lease || exit 0
+  if IFS= read -r renewed < /tmp/penguin-memory-debug/lease; then
+    case "$renewed" in ''|*[!0-9]*) ;; *) last=$renewed ;; esac
+  fi
   now=$(date +%s)
-  [ "$((now-last))" -lt 300 ] || exit 0
+  [ "$((now-last))" -lt 300 ] || { printf '%s\n' 'penguin debug lease expired' >&2; exit 0; }
   sleep 2
 done
 "#;
@@ -464,6 +467,10 @@ fn script(pid: u64, start: u64, deep: bool) -> String {
         r#"set -f
 pid={pid}
 expected={start}
+renew_lease() {{
+ lease=/tmp/penguin-memory-debug/lease
+ date +%s > "$lease.$$" && mv -f "$lease.$$" "$lease"
+}}
 check_target() {{
  IFS= read -r comm < "/proc/$pid/comm" || return 1
  [ "$comm" = java ] || return 1
@@ -472,7 +479,7 @@ check_target() {{
  [ "$1" = "$expected" ]
 }}
 check_target || {{ printf '%s\n' TARGET_CHANGED; exit 4; }}
-date +%s > /tmp/penguin-memory-debug/lease
+renew_lease || exit 1
 printf '%s\n' '---NMT---'
 if command -v jcmd >/dev/null 2>&1; then
  nmt=$(timeout 15 jcmd "$pid" VM.native_memory detail scale=KB 2>&1)
@@ -497,13 +504,47 @@ timeout 15 jcmd "$pid" Thread.print 2>&1 || true
 "#,
         )
     }
-    s.push_str("check_target || { printf '%s\\n' TARGET_CHANGED; exit 4; }\ndate +%s > /tmp/penguin-memory-debug/lease\nprintf '%s\\n' '---END---' PENGUIN_NATIVE_END\n");
+    s.push_str("check_target || { printf '%s\\n' TARGET_CHANGED; exit 4; }\nrenew_lease || exit 1\nprintf '%s\\n' '---END---' PENGUIN_NATIVE_END\n");
     s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keepalive_tolerates_an_interrupted_lease_write() {
+        use std::{fs, process::Command, thread};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let source = KEEPALIVE
+            .replace("/tmp/penguin-memory-debug", path)
+            .replace("sleep 2", "sleep 0.01");
+        let mut child = Command::new("sh").args(["-c", &source]).spawn().unwrap();
+        let result = (|| {
+            let lease = root.path().join("lease");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while fs::read_to_string(&lease)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                assert!(Instant::now() < deadline, "keepalive did not initialize");
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Force the old truncate/read race instead of relying on its timing.
+            fs::write(&lease, "").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let alive = child.try_wait().unwrap().is_none();
+            fs::write(root.path().join("stop"), "").unwrap();
+            alive
+        })();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            result,
+            "an empty lease must not terminate an active diagnostic session"
+        );
+    }
     #[test]
     fn debug_target_identity_and_image_are_explicit() {
         assert_eq!(

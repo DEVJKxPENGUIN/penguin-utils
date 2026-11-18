@@ -87,13 +87,6 @@ impl Repository {
         if require_feature && (!feature.starts_with("feature/") || feature.len() <= 8) {
             bail!("현재 브랜치는 feature/*여야 합니다 (현재: {feature})");
         }
-        if require_feature
-            && !runner
-                .run("git", &strings(&["status", "--porcelain"]), Some(&root))?
-                .is_empty()
-        {
-            bail!("미커밋·미추적 파일이 있습니다. 먼저 커밋하거나 stash하세요");
-        }
         let sha = runner.run("git", &strings(&["rev-parse", "HEAD"]), Some(&root))?;
         let fetch = runner.run(
             "git",
@@ -124,7 +117,7 @@ impl Repository {
         })
     }
 
-    pub fn lock(&self, runner: &Runner) -> Result<File> {
+    pub fn lock(&self, runner: &Runner, environment: crate::Environment) -> Result<File> {
         let common = runner.run(
             "git",
             &strings(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
@@ -135,9 +128,13 @@ impl Repository {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(Path::new(&common).join("penguin-deploy.lock"))?;
-        file.try_lock_exclusive()
-            .context("이 저장소에서 다른 penguin deploy가 실행 중입니다")?;
+            .open(Path::new(&common).join(format!("penguin-deploy-{}.lock", environment.name())))?;
+        file.try_lock_exclusive().with_context(|| {
+            format!(
+                "이 저장소에서 다른 penguin deploy {}가 실행 중입니다",
+                environment.name()
+            )
+        })?;
         Ok(file)
     }
 
@@ -165,6 +162,7 @@ impl Repository {
             &[
                 "fetch",
                 "--no-tags",
+                "--no-write-fetch-head",
                 &transport,
                 &format!("refs/heads/{target}:{tracking}"),
             ],
@@ -357,6 +355,33 @@ mod tests {
         let feature = git(&r, p, &["rev-parse", "HEAD"]);
         (t, r, base, feature)
     }
+    #[test]
+    fn deployment_locks_are_per_environment_and_shared_across_worktrees() {
+        let (t, r, base, _) = fixture();
+        git(
+            &r,
+            t.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github-secure.kakaocorp.com/team/evian.git",
+            ],
+        );
+        let repo = Repository::inspect(&r, t.path(), "origin", true).unwrap();
+        let mut other = Repository::inspect(&r, t.path(), "origin", true).unwrap();
+        let wt = Worktree::create(&r, t.path(), &base).unwrap();
+        other.root = wt.path();
+        let sandbox = repo.lock(&r, crate::Environment::Sandbox).unwrap();
+        let beta = other.lock(&r, crate::Environment::Beta).unwrap();
+        assert!(other.lock(&r, crate::Environment::Sandbox).is_err());
+        assert!(repo.lock(&r, crate::Environment::Beta).is_err());
+        drop(sandbox);
+        let _sandbox = other.lock(&r, crate::Environment::Sandbox).unwrap();
+        drop(beta);
+        let _beta = repo.lock(&r, crate::Environment::Beta).unwrap();
+    }
+
     #[test]
     fn accepts_enterprise_urls_and_rejects_lookalikes() {
         for s in [

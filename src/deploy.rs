@@ -20,8 +20,8 @@ pub fn run(args: DeployArgs, tx: &Sender<Event>, cancel: Arc<AtomicBool>) -> Res
     let r = Runner::new(cancel);
     send(tx, Event::Stage(0, "Git·인증·배포 대상 확인".into()));
     let repo = Repository::inspect(&r, &root()?, &args.remote, !args.dry_run)?;
-    let _lock = repo.lock(&r)?;
     let env = args.environment;
+    let _lock = repo.lock(&r, env)?;
     let branch = env.branch();
     send(
         tx,

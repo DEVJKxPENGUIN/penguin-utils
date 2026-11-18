@@ -15,7 +15,7 @@ penguin deploy sandbox
 penguin deploy beta
 ```
 
-`doctor`와 `deploy --dry-run`은 인증, workflow 존재 여부, 두 클러스터의 앱·workload 조회 권한을 검사합니다. 원격 브랜치를 변경하거나 sync를 실행하지 않습니다. 로컬 저장소에는 배포 중복 방지용 `.git/penguin-deploy.lock` 파일이 생기며 OS 파일 잠금은 종료 시 해제됩니다.
+`doctor`와 `deploy --dry-run`은 인증, workflow 존재 여부, 두 클러스터의 앱·workload 조회 권한을 검사합니다. 원격 브랜치를 변경하거나 sync를 실행하지 않습니다. 로컬 저장소에는 배포 중복 방지용 `.git/penguin-deploy-<환경>.lock` 파일이 생기며 OS 파일 잠금은 종료 시 해제됩니다.
 
 ## 설치
 
@@ -176,9 +176,9 @@ memory는 heap/non-heap·Direct Buffer 등 Prometheus 숫자와 limit/request, �
 
 ## 배포 동작
 
-1. 현재 저장소의 브랜치가 `feature/*`인지 확인하고 HEAD 커밋을 고정합니다. 미커밋·미추적 파일이 있으면 종료합니다.
+1. 현재 저장소의 브랜치가 `feature/*`인지 확인하고 HEAD 커밋을 고정합니다. 커밋된 HEAD만 배포하며, 스테이징·미커밋 변경과 미추적 파일은 배포에 포함하지 않고 그대로 보존합니다.
 2. GitHub workflow와 HN/GS 클러스터의 앱·실제 workload 조회 권한을 먼저 확인합니다.
-3. 최신 원격 `branch_sandbox` 또는 `branch_beta`를 fetch합니다. 저장소별 파일 잠금으로 penguin 중복 실행을 막습니다.
+3. 최신 원격 `branch_sandbox` 또는 `branch_beta`를 fetch합니다. 저장소·환경별 파일 잠금으로 같은 환경의 중복 배포를 막습니다. sandbox와 beta는 서로 다른 터미널에서 동시에 배포할 수 있으며, 같은 저장소의 다른 worktree에서도 동일 환경의 잠금을 공유합니다.
 4. 임시 detached worktree에서 고정한 피쳐 커밋을 `--no-ff`로 머지합니다. 원래 작업 디렉터리와 브랜치는 유지합니다.
 5. 충돌 시 파일명을 표시하고 push 없이 종료합니다. 성공·실패·Ctrl-C 모두 임시 worktree를 제거합니다. 이미 포함된 피쳐는 새 빌드 없이 종료합니다.
 6. `HEAD:refs/heads/branch_<환경>`만 일반 push하고 원격 SHA를 검증합니다. force push나 충돌 자동 해결, 동시 변경에 대한 자동 재머지는 하지 않습니다.
