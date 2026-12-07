@@ -8,26 +8,69 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{sync::mpsc::Sender, time::Instant};
 
-pub fn api(runner: &Runner, endpoint: &str) -> Result<Value> {
-    let response = runner.run("gh", &strings(&["api", "--hostname", "gitbill.devel.kakao.com", endpoint]), None)
-        .context("GitHub API 조회 실패 · gh auth login --hostname gitbill.devel.kakao.com 으로 인증을 확인하세요")?;
+fn api(runner: &Runner, remote: &Remote, endpoint: &str) -> Result<Value> {
+    let response = runner
+        .run(
+            "gh",
+            &strings(&["api", "--hostname", &remote.host, endpoint]),
+            None,
+        )
+        .with_context(|| {
+            format!(
+                "GitHub API 조회 실패 · gh auth login --hostname {} 으로 인증을 확인하세요",
+                remote.host
+            )
+        })?;
     serde_json::from_str(&response).context("GitHub API JSON 해석 실패")
+}
+
+pub fn default_branch(runner: &Runner, remote: &Remote) -> Result<String> {
+    let repository = api(runner, remote, &format!("repos/{}", remote.slug()))?;
+    repository["default_branch"]
+        .as_str()
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+        .context("원격 기본 브랜치를 찾을 수 없습니다. --branch로 지정하세요")
+}
+
+pub fn branch_head(runner: &Runner, remote: &Remote, branch: &str) -> Result<String> {
+    let branch_path = branch.split('/').map(encode).collect::<Vec<_>>().join("/");
+    let reference = api(
+        runner,
+        remote,
+        &format!("repos/{}/git/ref/heads/{branch_path}", remote.slug()),
+    )?;
+    crate::git::parse_sha(
+        reference["object"]["sha"]
+            .as_str()
+            .context("원격 브랜치 SHA 없음")?,
+    )
+}
+
+fn encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 pub fn preflight(runner: &Runner, remote: &Remote, branch: &str, workflow: &str) -> Result<u64> {
     if !workflow.ends_with(".yml") && !workflow.ends_with(".yaml") {
         bail!("workflow 파일은 .yml 또는 .yaml이어야 합니다");
     }
-    if workflow.contains('/') || workflow.contains(['?', '#']) {
+    if !workflow
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
         bail!("workflow는 경로 없이 파일명만 지정하세요");
     }
     let slug = remote.slug();
+    let reference = encode(branch);
     api(
         runner,
-        &format!("repos/{slug}/contents/.github/workflows/{workflow}?ref={branch}"),
+        remote,
+        &format!("repos/{slug}/contents/.github/workflows/{workflow}?ref={reference}"),
     )?;
     let value = api(
         runner,
+        remote,
         &format!("repos/{slug}/actions/workflows/{workflow}"),
     )?;
     if value["state"].as_str() != Some("active") {
@@ -64,6 +107,7 @@ pub fn watch(
     let Poll { timeout, interval } = poll;
     let start = Instant::now();
     let slug = remote.slug();
+    let branch_query = encode(branch);
     let mut run_id = None;
     let mut announced = false;
     loop {
@@ -71,9 +115,9 @@ pub fn watch(
             bail!("Actions 빌드 제한 시간 초과 · push된 SHA: {sha}");
         }
         let run = if let Some(id) = run_id {
-            api(runner, &format!("repos/{slug}/actions/runs/{id}"))?
+            api(runner, remote, &format!("repos/{slug}/actions/runs/{id}"))?
         } else {
-            let listing = api(runner, &format!("repos/{slug}/actions/workflows/{workflow}/runs?branch={branch}&head_sha={sha}&event=push&per_page=100"))?;
+            let listing = api(runner, remote, &format!("repos/{slug}/actions/workflows/{workflow}/runs?branch={branch_query}&head_sha={sha}&event=push&per_page=100"))?;
             match matching_run(
                 listing["workflow_runs"]
                     .as_array()
@@ -107,6 +151,7 @@ pub fn watch(
         loop {
             let jobs = api(
                 runner,
+                remote,
                 &format!("repos/{slug}/actions/runs/{id}/jobs?per_page=100&page={page}"),
             )?;
             let items = jobs["jobs"].as_array().context("jobs 없음")?;

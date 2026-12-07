@@ -3,7 +3,7 @@ use crate::{
     command::{policy_denied, Runner},
     memory::data::{self as kube, items_at, quantity, text, Prometheus, Sample},
 };
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,7 +74,7 @@ pub fn memory_query() -> String {
     ].join(" or on(__name__) ")
 }
 
-pub fn node_query() -> String {
+pub fn node_query(cluster_labels: &[String]) -> String {
     let mut parts = vec!["node_uname_info".to_string()];
     for (prefix, counter) in [
         ("root_cpu", "container_cpu_usage_seconds_total{id=\"/\"}"),
@@ -93,7 +93,11 @@ pub fn node_query() -> String {
             &format!("{prefix}_ts"),
         ));
     }
-    let grouping = "instance,job,node,billing_cluster,cluster";
+    let grouping = ["instance", "job", "node"]
+        .into_iter()
+        .chain(cluster_labels.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(",");
     for (suffix, rate) in [("now", "irate"), ("avg", "rate")] {
         parts.push(alias(
             &format!(
@@ -171,11 +175,19 @@ pub fn collect(r: &Runner, ctx: &str, p: &Prometheus, args: &HealthArgs) -> Resu
         }
     }
     let memory = kube::query(r, ctx, p, &memory_query())?;
-    let node = kube::query(r, ctx, p, &node_query())?;
-    validate_cluster(&memory.iter().chain(&node).collect::<Vec<_>>())?;
+    let node = kube::query(r, ctx, p, &node_query(&args.cluster_labels))?;
+    kube::validate_cluster(memory.iter().chain(&node), &args.cluster_labels)?;
     let app_rows = app_rows(&pods, &rs, &inventory, &memory, args);
     let node_rows = node_rows(&nodes, &memory, &node, args);
-    let mut observations = dump_observations(&pods, &rs, &inventory, &nodes, &memory, &node);
+    let mut observations = dump_observations(
+        &pods,
+        &rs,
+        &inventory,
+        &nodes,
+        &memory,
+        &node,
+        &args.cluster_labels,
+    );
     for (name, value) in [
         ("app_memory_warning_percent", args.app_memory_warning),
         ("app_memory_critical_percent", args.app_memory_critical),
@@ -233,12 +245,13 @@ fn dump_observations(
     nodes: &[Value],
     memory: &[Sample],
     node: &[Sample],
+    cluster_labels: &[String],
 ) -> Vec<crate::dump::model::Point> {
     use crate::dump::model::Point;
     let owners = owner_map(rs, inventory);
     let mut points = vec![];
     for sample in memory.iter().chain(node) {
-        let mut p = Point::sample(sample);
+        let mut p = Point::sample(sample, cluster_labels);
         if !p.pod.is_empty() {
             let Some(pod) = pods.iter().find(|v| {
                 text(v, "/metadata/namespace") == p.namespace && text(v, "/metadata/name") == p.pod
@@ -329,20 +342,6 @@ fn dump_observations(
         }
     }
     points
-}
-
-fn validate_cluster(samples: &[&Sample]) -> Result<()> {
-    for key in ["billing_cluster", "cluster"] {
-        let values: BTreeSet<_> = samples
-            .iter()
-            .map(|s| s.label(key))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if values.len() > 1 {
-            bail!("Prometheus에 여러 {key} 지표가 섞여 있습니다: {}. 클러스터 전용 Prometheus를 선택하세요",values.into_iter().collect::<Vec<_>>().join(", "));
-        }
-    }
-    Ok(())
 }
 
 pub fn assess(
@@ -883,6 +882,7 @@ mod tests {
 
     fn args() -> HealthArgs {
         HealthArgs {
+            cluster_labels: vec!["cluster".into()],
             dump: false,
             app_memory_warning: 80.0,
             app_memory_critical: 90.0,
@@ -1158,16 +1158,23 @@ mod tests {
 
     #[test]
     fn federated_clusters_are_not_combined() {
-        let a = sample("health_memory_avg", 1.0, &[("billing_cluster", "a")]);
-        let b = sample("health_memory_avg", 1.0, &[("billing_cluster", "b")]);
-        assert!(validate_cluster(&[&a, &b]).is_err());
+        let a = sample("health_memory_avg", 1.0, &[("site_cluster", "a")]);
+        let b = sample("health_memory_avg", 1.0, &[("site_cluster", "b")]);
+        let labels = vec!["cluster".into(), "site_cluster".into()];
+        assert!(kube::validate_cluster([&a, &b].into_iter(), &labels).is_err());
+        assert!(node_query(&labels).contains("sum by(instance,job,node,cluster,site_cluster)"));
+        let point = crate::dump::model::Point::sample(&a, &labels);
+        assert_eq!(
+            point.labels.get("site_cluster").map(String::as_str),
+            Some("a")
+        );
     }
 
     #[test]
     fn query_unions_keep_current_average_and_timestamp_metrics_distinct() {
         // PromQL set matching excludes __name__ by default; a bare `or` would
         // silently discard the averages and timestamps with the same labels.
-        for query in [memory_query(), node_query()] {
+        for query in [memory_query(), node_query(&["cluster".into()])] {
             assert!(query.contains(" or on(__name__) "));
             assert!(!query.replace(" or on(__name__) ", " ").contains(" or "));
         }

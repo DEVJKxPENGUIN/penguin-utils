@@ -109,18 +109,8 @@ pub struct Paths {
 }
 impl Paths {
     pub fn discover() -> Result<Self> {
-        let root = if let Some(p) = std::env::var_os("PENGUIN_CONFIG_DIR") {
-            PathBuf::from(p)
-        } else {
-            PathBuf::from(std::env::var_os("HOME").context("HOME을 찾을 수 없습니다")?)
-                .join(".penguin")
-        };
         Ok(Self {
-            root: if root.is_absolute() {
-                root
-            } else {
-                std::env::current_dir()?.join(root)
-            },
+            root: crate::config::config_dir()?,
         })
     }
     pub fn config(&self) -> PathBuf {

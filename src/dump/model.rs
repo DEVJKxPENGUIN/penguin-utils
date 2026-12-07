@@ -54,7 +54,7 @@ impl Point {
             status: if value.is_some() { "ok" } else { "missing" }.into(),
         }
     }
-    pub fn sample(sample: &Sample) -> Self {
+    pub fn sample(sample: &Sample, cluster_labels: &[String]) -> Self {
         let mut p = Self::gauge(sample.metric(), Some(sample.value), unit(sample.metric()));
         p.source = "prometheus".into();
         p.namespace = ["namespace", "kubernetes_namespace", "k8s_namespace_name"]
@@ -74,17 +74,11 @@ impl Point {
         // Keep time out of the series labels so successive values have the same identity.
         p.evaluation_at_ms = Some((sample.time * 1000.0).max(0.0) as u64);
         for key in [
-            "id",
-            "area",
-            "state",
-            "job",
-            "instance",
-            "billing_cluster",
-            "cluster",
-            "cpu",
-            "vendor",
-            "version",
-        ] {
+            "id", "area", "state", "job", "instance", "cpu", "vendor", "version",
+        ]
+        .into_iter()
+        .chain(cluster_labels.iter().map(String::as_str))
+        {
             let value = sample.label(key);
             if !value.is_empty() {
                 p.labels.insert(key.into(), value.into());
@@ -331,10 +325,10 @@ mod tests {
             value: 1.0,
             time: 1.0,
         };
-        let a = Point::sample(&sample);
+        let a = Point::sample(&sample, &[]);
         sample.time = 2.0;
         sample.value = 2.0;
-        let b = Point::sample(&sample);
+        let b = Point::sample(&sample, &[]);
         assert_eq!(a.labels, b.labels);
         assert_ne!(a.evaluation_at_ms, b.evaluation_at_ms);
     }

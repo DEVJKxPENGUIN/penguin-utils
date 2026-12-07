@@ -56,7 +56,7 @@ class TerminalTests(unittest.TestCase):
         self.assertIn(ESC + b"[?1049l", data)
         self.assertIn(b"live status", data)
         self.assertIn(b"build-image", data)
-        self.assertIn(b"sandbox-gs", data)
+        self.assertIn(b"sandbox-west", data)
         self.assertTrue(restored)
 
     def test_keyboard_cancel_restores_terminal(self):

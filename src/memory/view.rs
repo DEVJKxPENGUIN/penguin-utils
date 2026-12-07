@@ -1,6 +1,6 @@
 use super::{
     data::{self, Cluster, Diagnostics, Discovery, Pod, Prometheus, Sample, Snapshot, Workload},
-    debug, diagnostic, MemoryArgs,
+    debug, diagnostic,
 };
 use crate::command::{clean, policy_denied, Runner};
 use anyhow::{bail, Result};
@@ -72,6 +72,7 @@ enum Action {
         deep: bool,
         known: Vec<String>,
         native: Arc<Mutex<debug::Collector>>,
+        cluster_labels: Vec<String>,
     },
 }
 enum Reply {
@@ -118,8 +119,10 @@ impl Job {
                         deep,
                         known,
                         native,
+                        cluster_labels,
                     } => {
-                        let snapshot = data::snapshot(&r, &ctx, &ns, &prometheus, &workload)?;
+                        let snapshot =
+                            data::snapshot(&r, &ctx, &ns, &prometheus, &workload, cluster_labels)?;
                         let pods = snapshot.pods.clone();
                         native.lock().unwrap().retain(&ctx, &ns, &pods);
                         let _ = tx.send(Reply::Snapshot(snapshot));
@@ -237,16 +240,15 @@ struct Model {
     dump_tick_snapshot: bool,
     dump_tick_error: Option<String>,
     native: Arc<Mutex<debug::Collector>>,
+    cluster_labels: Vec<String>,
     detail_tab: DetailTab,
     focus: usize,
 }
 impl Model {
-    fn new(args: &MemoryArgs) -> Self {
-        let mut model = Self::empty(args.dump);
-        model.native = Arc::new(Mutex::new(debug::Collector::new(debug::Options {
-            image: args.debug_image.clone(),
-            enabled: !args.no_debug_container,
-        })));
+    fn new(dump: bool, native: debug::Options, cluster_labels: Vec<String>) -> Self {
+        let mut model = Self::empty(dump);
+        model.native = Arc::new(Mutex::new(debug::Collector::new(native)));
+        model.cluster_labels = cluster_labels;
         model.job = Some(Job::start(Action::Clusters));
         model
     }
@@ -280,6 +282,7 @@ impl Model {
                 image: String::new(),
                 enabled: false,
             }))),
+            cluster_labels: vec![],
             detail_tab: DetailTab::Summary,
             focus: 0,
         }
@@ -367,6 +370,7 @@ impl Model {
                     .map(|c| c.id.clone())
                     .collect(),
                 native: self.native.clone(),
+                cluster_labels: self.cluster_labels.clone(),
             },
         };
         self.launch(action, "조회 중");
@@ -618,7 +622,12 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(cancel: Arc<AtomicBool>, args: MemoryArgs) -> Result<()> {
+pub fn run(
+    cancel: Arc<AtomicBool>,
+    dump: bool,
+    native: debug::Options,
+    cluster_labels: Vec<String>,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("penguin k8s memory는 대화형 터미널(TTY)에서 실행하세요");
     }
@@ -626,7 +635,7 @@ pub fn run(cancel: Arc<AtomicBool>, args: MemoryArgs) -> Result<()> {
     let _restore = Restore;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut model = Model::new(&args);
+    let mut model = Model::new(dump, native, cluster_labels);
     let mut previous_view = None;
     let start = Instant::now();
     loop {
@@ -1486,6 +1495,7 @@ mod tests {
         model.namespace = "default".into();
         let future = SystemTime::now() + Duration::from_secs(3600);
         model.snapshot = Some(Snapshot {
+            cluster_labels: vec![],
             at: future,
             warnings: vec![],
             pods: vec![Pod {
@@ -1524,7 +1534,7 @@ mod tests {
         let mut m = diagnostic_model();
         m.detail_tab = DetailTab::Summary;
         let p = &mut m.snapshot.as_mut().unwrap().pods[0];
-        p.name = "evian-web-deployment-abcde".into();
+        p.name = "webapp-web-deployment-abcde".into();
         p.samples = vec![
             sample(
                 "container_memory_working_set_bytes",
@@ -1600,7 +1610,7 @@ mod tests {
             ..Default::default()
         });
         let mut second = p.clone();
-        second.name = "evian-web-deployment-fghij".into();
+        second.name = "webapp-web-deployment-fghij".into();
         second.containers[0].id = "containerd://two".into();
         m.snapshot.as_mut().unwrap().pods.push(second);
         m

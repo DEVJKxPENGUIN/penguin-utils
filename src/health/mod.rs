@@ -7,6 +7,8 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Args, Clone)]
 pub struct HealthArgs {
+    #[arg(skip)]
+    pub cluster_labels: Vec<String>,
     /// 클러스터 선택 후 종료할 때까지 시계열 dump 기록
     #[arg(long)]
     pub dump: bool,
@@ -58,7 +60,12 @@ impl HealthArgs {
     }
 }
 
-pub fn run(args: HealthArgs, cancel: Arc<AtomicBool>) -> Result<()> {
+pub fn run(
+    mut args: HealthArgs,
+    cluster_labels: Vec<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    args.cluster_labels = cluster_labels;
     args.validate()?;
     crate::dump::prepare(args.dump)?;
     view::run(args, cancel)

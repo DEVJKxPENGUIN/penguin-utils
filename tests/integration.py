@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from urllib.parse import quote
 
 PENGUIN = Path(os.environ.get("PENGUIN_TEST_BIN", Path(__file__).resolve().parents[1] / "target/debug/penguin"))
 GIT = shutil.which("git")
@@ -22,9 +23,10 @@ import json, os, pathlib, subprocess, sys, time
 a=sys.argv[1:]; tool=pathlib.Path(sys.argv[0]).name
 root=pathlib.Path(os.environ["PENGUIN_FIXTURE"])
 cfg=json.loads((root/"fixture.json").read_text()); env=os.environ.get("PENGUIN_DEPLOY_ENV",cfg["environment"]); project=cfg["project"]
-real=cfg["git"]; bare=str(root/"remote.git"); branch="branch_"+env
+real=cfg["git"]; bare=str(root/"remote.git"); branch=cfg.get("source_branch", "branch_"+env)
 def emit(v): print(json.dumps(v)); sys.exit(0)
 def sha(): return subprocess.check_output([real,"--git-dir",bare,"rev-parse",branch],text=True).strip()
+def app_sha(): return cfg.get("deployed_sha") or sha()
 with (root/"calls.jsonl").open("a") as f: f.write(json.dumps([tool,a])+"\n")
 if tool=="git":
     if "fetch" in a and cfg.get("concurrent_fetch"):
@@ -38,15 +40,20 @@ if tool=="git":
         (root/"merging").touch(); time.sleep(30)
     if "push" in a and cfg.get("reject_push"):
         print("! [rejected] non-fast-forward",file=sys.stderr);sys.exit(1)
-    a=[bare if s==f"http://gitbill.devel.kakao.com/team/{project}.git" else s for s in a]
+    a=[bare if s==f"http://api.example.test/team/{project}.git" else s for s in a]
+    if cfg.get("github_host") == "github.com" and any(cmd in a for cmd in ("fetch", "push", "ls-remote")):
+        a=[bare if s=="origin" else s for s in a]
     os.execv(real,[real]+a)
 if tool=="gh":
     endpoint=a[-1]
+    assert a[a.index("--hostname")+1] == cfg.get("github_host", "api.example.test"), a
     if cfg.get("auth_failure"):
         print("HTTP 401: Bad credentials",file=sys.stderr);sys.exit(1)
+    if endpoint == f"repos/team/{project}": emit({"default_branch":branch})
+    if endpoint.endswith("/git/ref/heads/"+branch): emit({"object":{"sha":sha()}})
     if "/contents/" in endpoint: emit({"name":"workflow.yml"})
     if "/jobs?" in endpoint: emit({"jobs":[{"name":"build-image","status":"completed","conclusion":"success"}]})
-    run={"id":42,"workflow_id":7,"head_sha":sha(),"head_branch":branch,"event":"push","status":"completed","conclusion":"failure" if cfg.get("build_failure") else "success","html_url":"https://github-secure.kakaocorp.com/team/project/actions/runs/42"}
+    run={"id":42,"workflow_id":7,"head_sha":app_sha(),"head_branch":branch,"event":"push","status":"completed","conclusion":"failure" if cfg.get("build_failure") else "success","html_url":"https://github.example.test/team/project/actions/runs/42"}
     if "/runs?" in endpoint:
         old=dict(run,id=999,head_sha="0"*40)
         emit({"workflow_runs":[old,run]})
@@ -59,9 +66,20 @@ if tool=="kubectl":
     if cfg.get("cluster_failure"):
         print("Forbidden",file=sys.stderr);sys.exit(1)
     if "applications.argoproj.io" in a:
-        emit({"items":[{"metadata":{"name":f"{env}-{project}-web"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"},"resources":[{"kind":"Rollout","name":project+"-web","namespace":"default"}]}}]})
-    tag=cfg["original_sha"] if cfg.get("stale_image") else sha()
-    emit({"kind":"Rollout","metadata":{"generation":2},"spec":{"replicas":2,"template":{"spec":{"containers":[{"image":f"registry/{project}-web:{env}-{tag[:10]}"}]}}},"status":{"observedGeneration":"2","phase":"Healthy","replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2,"currentPodHash":"new","stableRS":"new","conditions":[{"type":"Completed","status":"True"}]}})
+        name=f"{env}-{project}-web"
+        resources=[{"kind":"Rollout","name":project+"-web","namespace":"default"}]
+        if project == "utility-server":
+            name=f"{env}-utility"
+            resources.append({"kind":"CronJob","name":"utility-monitor","namespace":"default"})
+        name=cfg.get("app_name", name)
+        emit({"items":[{"metadata":{"name":name},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"},"resources":resources}}]})
+    if "cronjobs.batch" in a:
+        emit({"kind":"CronJob","spec":{"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"image":"registry/curl:8.19.0"}]}}}}}})
+    tag=cfg["original_sha"] if cfg.get("stale_image") else app_sha()
+    image=cfg.get("image_name", "utility" if project == "utility-server" else project+"-web")
+    prefix=cfg.get("tag_prefix", env+"-")
+    suffix=cfg.get("tag_suffix", "")
+    emit({"kind":"Rollout","metadata":{"generation":2},"spec":{"replicas":2,"template":{"spec":{"containers":[{"image":f"registry/{image}:{prefix}{tag[:10]}{suffix}"}]}}},"status":{"observedGeneration":"2","phase":"Healthy","replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2,"currentPodHash":"new","stableRS":"new","conditions":[{"type":"Completed","status":"True"}]}})
 print("unexpected fixture call",tool,a,file=sys.stderr);sys.exit(1)
 '''
 
@@ -78,7 +96,7 @@ class DeploymentTests(unittest.TestCase):
             p = self.bin / tool
             p.write_text(FIXTURE)
             p.chmod(0o755)
-        self.cfg = {"git": GIT, "environment": "sandbox", "project": "evian"}
+        self.cfg = {"git": GIT, "environment": "sandbox", "project": "webapp"}
         self.git("init", "-b", "branch_sandbox")
         self.git("config", "user.name", "Penguin Test")
         self.git("config", "user.email", "penguin@example.invalid")
@@ -90,7 +108,7 @@ class DeploymentTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD")
         self.cfg["original_sha"] = self.base
         subprocess.run([GIT, "clone", "--bare", str(self.repo), str(self.root / "remote.git")], check=True, capture_output=True)
-        self.git("remote", "add", "origin", "https://github-secure.kakaocorp.com/team/evian.git")
+        self.git("remote", "add", "origin", "https://github.example.test/team/webapp.git")
         self.git("checkout", "-b", "feature/test")
         (self.repo / "file").write_text("feature\n")
         self.git("commit", "-am", "feature")
@@ -107,7 +125,32 @@ class DeploymentTests(unittest.TestCase):
 
     def environment(self):
         (self.root / "fixture.json").write_text(json.dumps(self.cfg))
-        return dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], PENGUIN_FIXTURE=str(self.root))
+        phases = [
+            {
+                "phase": phase,
+                "git-target-branch": f"branch_{phase}",
+                "git-source-branch": "feature/*",
+                "clusters": [
+                    {"dc": dc, "kubectl-context": f"test-{phase}-{dc}"}
+                    for dc in ("east", "west")
+                ],
+            }
+            for phase in ("sandbox", "beta")
+        ]
+        production = {"phase": "prod", "clusters": [{"kubectl-context": "prod-fixture"}]}
+        if self.cfg["project"] == "utility-server":
+            production["argocd-app"] = "prod-utility"
+        settings = {
+            "github": {
+                "git_base_url": "http://api.example.test",
+                "remote_host_aliases": ["github.example.test"],
+            },
+            "phases": [*phases, production],
+        }
+        settings.update(self.cfg.get("settings", {}))
+        (self.root / "settings.json").write_text(json.dumps(settings))
+        return dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                    PENGUIN_FIXTURE=str(self.root), PENGUIN_CONFIG_DIR=str(self.root))
 
     def run_penguin(self, *args):
         return subprocess.run([str(PENGUIN), "deploy", self.cfg["environment"], "--plain", "--poll-interval", "1", "--timeout", "1", *args], cwd=self.repo, env=self.environment(), capture_output=True, text=True, timeout=35)
@@ -122,15 +165,108 @@ class DeploymentTests(unittest.TestCase):
         p = self.root / "calls.jsonl"
         return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
+    def assert_watch_only(self):
+        for tool, args in self.calls():
+            if tool == "git":
+                self.assertFalse(set(args) & {"fetch", "merge", "push", "worktree"}, args)
+            if tool == "argocd":
+                self.assertNotIn("sync", args)
+
+    def test_beta_watch_reattaches_after_remote_advances(self):
+        bare = [GIT, "--git-dir", str(self.root / "remote.git")]
+        subprocess.run([*bare, "branch", "branch_beta", self.base], check=True)
+        self.cfg["environment"] = "beta"
+        result = self.run_penguin()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pushed = self.remote_sha()
+        tree = self.git("rev-parse", f"{pushed}^{{tree}}")
+        next_sha = self.git("commit-tree", tree, "-p", pushed, "-m", "next deploy")
+        self.git("push", str(self.root / "remote.git"), f"{next_sha}:refs/heads/branch_beta")
+        self.cfg["deployed_sha"] = pushed
+        (self.root / "calls.jsonl").unlink()
+
+        result = self.run_penguin("--watch")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"감시 대상 · branch_beta · {pushed}", result.stdout)
+        self.assert_watch_only()
+        self.assert_clean()
+
+    def test_prod_watch_uses_remote_main_or_master_and_accepts_old_sha(self):
+        self.git("remote", "set-url", "origin", "https://github.example.test/team/utility-server.git")
+        for branch in ("main", "master"):
+            with self.subTest(branch=branch):
+                self.cfg.update(project="utility-server", environment="prod", source_branch=branch)
+                bare = [GIT, "--git-dir", str(self.root / "remote.git")]
+                subprocess.run([*bare, "branch", branch, self.base], check=True)
+                result = self.run_penguin("--watch", "--context", "prod-fixture")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"감시 대상 · {branch} · {self.base}", result.stdout)
+                self.assertIn("별도 이미지 CronJob", result.stdout)
+
+                self.git("push", str(self.root / "remote.git"), f"{self.feature}:refs/heads/{branch}")
+                self.cfg["deployed_sha"] = self.base
+                (self.root / "calls.jsonl").unlink()
+                result = self.run_penguin("--watch", "--sha", self.base, "--context", "prod-fixture")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"감시 대상 · {branch} · {self.base}", result.stdout)
+                self.assert_watch_only()
+                self.assertFalse(any("/git/ref/" in args[-1] for tool, args in self.calls() if tool == "gh"))
+                del self.cfg["deployed_sha"]
+
+    def test_custom_phase_workflow_app_and_image_rules_on_github_com(self):
+        self.git("remote", "set-url", "origin", "git@github.com:team/webapp.git")
+        self.cfg.update(
+            environment="preview", source_branch="deploy/preview", github_host="github.com",
+            app_name="release-preview-webapp-web", image_name="service-webapp-web",
+            tag_prefix="preview.", tag_suffix=".ready",
+            settings={
+                "rules": {
+                    "workflow": "build-{project}.yaml",
+                    "argocd-apps": ["release-{phase}-{project}-*"],
+                    "image-names": ["service-{project}-*"],
+                    "image-tag": "{phase}.{short-sha}.ready",
+                },
+                "phases": [{"phase": "preview", "git-target-branch": "deploy/preview",
+                            "git-source-branch": "feature/*", "clusters": [{"dc": "east", "kubectl-context": "custom-context"}]}],
+            },
+        )
+        bare = [GIT, "--git-dir", str(self.root / "remote.git")]
+        subprocess.run([*bare, "branch", "deploy/preview", self.base], check=True)
+        env = self.environment()
+        override = self.root / "repo-settings.json"
+        (self.root / "settings.json").rename(override)
+        result = subprocess.run(
+            [str(PENGUIN), "deploy", "preview", "--watch", "--plain", "--config", str(override)],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=35,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"감시 대상 · deploy/preview · {self.base}", result.stdout)
+        self.assertIn("east / release-preview-webapp-web", result.stdout)
+        self.assertTrue(any("build-webapp.yaml" in args[-1] for tool, args in self.calls() if tool == "gh"))
+        self.assertTrue(any("custom-context" in args for tool, args in self.calls() if tool == "kubectl"))
+        self.assert_watch_only()
+
+        result = subprocess.run(
+            [str(PENGUIN), "deploy", "preview", "--plain", "--config", str(override)],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=35,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any("push" in args and "origin" in args for tool, args in self.calls() if tool == "git"))
+        merged = subprocess.check_output([*bare, "rev-parse", "deploy/preview"], text=True).strip()
+        self.assertEqual(self.git("show", "-s", "--format=%P", merged), self.base + " " + self.feature)
+        self.assert_clean()
+
+
     def test_success_for_three_projects_and_both_environments(self):
         # Separate fixtures keep every merge and remote independent.
-        for project, env in [("evian", "sandbox"), ("tahiti", "sandbox"), ("bahama", "sandbox"), ("evian", "beta"), ("tahiti", "beta"), ("bahama", "beta")]:
+        for project, env in [("webapp", "sandbox"), ("payments", "sandbox"), ("worker", "sandbox"), ("webapp", "beta"), ("payments", "beta"), ("worker", "beta")]:
             with self.subTest(project=project, environment=env):
-                if (project, env) != ("evian", "sandbox"):
+                if (project, env) != ("webapp", "sandbox"):
                     self.tearDown()
                     self.setUp()
                 self.cfg.update(project=project, environment=env)
-                self.git("remote", "set-url", "origin", f"https://github-secure.kakaocorp.com/team/{project}.git")
+                self.git("remote", "set-url", "origin", f"https://github.example.test/team/{project}.git")
                 if env == "beta":
                     subprocess.run([GIT, "--git-dir", str(self.root / "remote.git"), "branch", "branch_beta", self.base], check=True)
                 result = self.run_penguin()
@@ -168,7 +304,8 @@ class DeploymentTests(unittest.TestCase):
 
     def test_sandbox_lock_allows_beta_but_rejects_another_sandbox(self):
         subprocess.run([GIT, "--git-dir", str(self.root / "remote.git"), "branch", "branch_beta", self.base], check=True)
-        with (self.repo / ".git/penguin-deploy-sandbox.lock").open("w") as lock:
+        target = quote("api.example.test/team/webapp/branch_sandbox", safe="")
+        with (self.repo / ".git" / f"penguin-deploy-{target}.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             result = self.run_penguin()
             self.assertNotEqual(result.returncode, 0)

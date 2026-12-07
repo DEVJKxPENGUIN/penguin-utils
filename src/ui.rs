@@ -54,8 +54,10 @@ const STEPS: [&str; 6] = [
     "Actions 빌드",
     "배포 확인",
 ];
+const WATCH_STEPS: [&str; 3] = ["감시 대상 확인", "Actions 빌드", "배포 확인"];
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 struct Model {
+    steps: &'static [&'static str],
     title: String,
     stage: usize,
     detail: String,
@@ -66,8 +68,9 @@ struct Model {
     offset: usize,
 }
 impl Model {
-    fn new() -> Self {
+    fn new(watch: bool) -> Self {
         Self {
+            steps: if watch { &WATCH_STEPS } else { &STEPS },
             title: "준비 중".into(),
             stage: 0,
             detail: String::new(),
@@ -89,7 +92,13 @@ impl Model {
                 self.detail = clean(&d);
                 self.rows.clear();
                 self.offset = 0;
-                Some(format!("[{} / 6] {} · {}", i + 1, STEPS[i], self.detail))
+                Some(format!(
+                    "[{} / {}] {} · {}",
+                    i + 1,
+                    self.steps.len(),
+                    self.steps[i],
+                    self.detail
+                ))
             }
             Event::Detail(d) => {
                 let d = clean(&d);
@@ -167,8 +176,8 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(rx: Receiver<Event>, cancel: Arc<AtomicBool>, plain: bool) -> Result<()> {
-    let mut model = Model::new();
+pub fn run(rx: Receiver<Event>, cancel: Arc<AtomicBool>, plain: bool, watch: bool) -> Result<()> {
+    let mut model = Model::new(watch);
     if plain {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -247,7 +256,8 @@ pub fn run(rx: Receiver<Event>, cancel: Arc<AtomicBool>, plain: bool) -> Result<
                     .border_style(Style::default().fg(Color::DarkGray)),
             );
             f.render_widget(header, chunks[0]);
-            let stages: Vec<Span> = STEPS
+            let stages: Vec<Span> = model
+                .steps
                 .iter()
                 .enumerate()
                 .flat_map(|(i, label)| {
@@ -278,7 +288,7 @@ pub fn run(rx: Receiver<Event>, cancel: Arc<AtomicBool>, plain: bool) -> Result<
             let ratio = if matches!(model.finished, Some((true, _))) {
                 1.0
             } else {
-                model.stage as f64 / 6.0
+                model.stage as f64 / model.steps.len() as f64
             };
             f.render_widget(
                 Gauge::default()

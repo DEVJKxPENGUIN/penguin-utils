@@ -15,7 +15,7 @@ pub fn memory(scope: &Scope, snapshot: &Snapshot) -> Batch {
             {
                 continue;
             }
-            let mut p = Point::sample(s);
+            let mut p = Point::sample(s, &snapshot.cluster_labels);
             p.namespace = scope.namespace.clone();
             p.workload = scope.workload.clone();
             p.node = pod.node.clone();

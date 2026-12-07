@@ -1,8 +1,8 @@
 use crate::{
     command::{strings, Poll, Runner},
+    config::{matches_pattern, Cluster as ClusterConfig},
     pause,
     ui::{Event, Row, State},
-    Environment,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use std::{
 
 pub struct Cluster {
     pub context: String,
+    dc: Option<String>,
     apps: Vec<String>,
     resources: HashMap<String, Vec<Value>>,
     core: Option<Core>,
@@ -121,26 +122,30 @@ impl Core {
 
 pub fn discover(
     r: &Runner,
-    contexts: &[String],
-    ns: &str,
-    environment: Environment,
-    project: &str,
+    contexts: &[ClusterConfig],
+    target: Target<'_>,
     requested: &[String],
     tx: &Sender<Event>,
 ) -> Result<Vec<Cluster>> {
+    let ns = target.namespace;
     let mut clusters = vec![];
-    let prefix = format!("{}-{project}-", environment.name());
-    for ctx in contexts {
-        let items = application_list(r, ctx, ns)
-            .with_context(|| format!("{ctx} 사전 점검 실패 · push하지 않았습니다"))?;
+    for config in contexts {
+        let ctx = &config.kubectl_context;
+        let items =
+            application_list(r, ctx, ns).with_context(|| format!("{ctx} 앱 사전 점검 실패"))?;
         let mut apps = vec![];
         let mut known_resources = HashMap::new();
         for item in &items {
             let name = item["metadata"]["name"].as_str().unwrap_or("");
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            if !requested.is_empty() && !requested.iter().any(|s| s == name) {
+            let selected = if requested.is_empty() {
+                target
+                    .app_patterns
+                    .iter()
+                    .any(|pattern| matches_pattern(pattern, name))
+            } else {
+                requested.iter().any(|s| s == name)
+            };
+            if !selected {
                 continue;
             }
             apps.push(name.to_string());
@@ -164,18 +169,17 @@ pub fn discover(
             );
         }
         apps.sort();
+        for name in requested {
+            if !apps.contains(name) {
+                bail!("{ctx}: 요청한 앱 {name}을 찾을 수 없습니다");
+            }
+        }
         if apps.is_empty() {
-            bail!("{ctx}: {prefix}* 배포 앱이 없습니다. --app 및 context를 확인하세요");
+            let patterns = target.app_patterns.join(", ");
+            bail!("{ctx}: {patterns} 배포 앱이 없습니다. --app 및 --context를 확인하세요");
         }
         if known_resources.values().all(Vec::is_empty) {
             bail!("{ctx}: 선택한 앱에서 배포 workload를 찾지 못했습니다");
-        }
-        if !requested.is_empty() {
-            for name in requested {
-                if !apps.contains(name) {
-                    bail!("{ctx}: 요청한 앱 {name}을 찾을 수 없습니다");
-                }
-            }
         }
         let _ = tx.send(Event::Log(format!("{ctx} · {}", apps.join(", "))));
         let core = match probe_core(r, ctx, ns) {
@@ -199,6 +203,7 @@ pub fn discover(
         };
         clusters.push(Cluster {
             context: ctx.clone(),
+            dc: config.dc.clone(),
             apps,
             resources: known_resources,
             core,
@@ -226,11 +231,17 @@ fn read_workload(r: &Runner, ctx: &str, resource: &Value) -> Result<Value> {
     kubectl(r, ctx, ns, &["get", kind, name])
 }
 
-pub fn image_matches(image: &str, env: &str, sha: &str) -> bool {
+fn image_matches(image: &str, rule: &str, sha: &str) -> bool {
     let Some((_, tag)) = image.rsplit_once(':') else {
         return false;
     };
-    let Some(short) = tag.strip_prefix(&format!("{env}-")) else {
+    let Some((prefix, suffix)) = rule.split_once("{short-sha}") else {
+        return false;
+    };
+    let Some(short) = tag
+        .strip_prefix(prefix)
+        .and_then(|tag| tag.strip_suffix(suffix))
+    else {
         return false;
     };
     short.len() >= 7
@@ -252,7 +263,7 @@ fn condition(v: &Value, name: &str) -> bool {
     })
 }
 
-pub fn workload_status(workload: &Value, project: &str, env: &str, sha: &str) -> (bool, String) {
+fn project_images<'a>(workload: &'a Value, patterns: &[String]) -> Vec<&'a str> {
     let kind = workload["kind"].as_str().unwrap_or("");
     let spec = &workload["spec"];
     let pod = if kind == "CronJob" {
@@ -260,10 +271,10 @@ pub fn workload_status(workload: &Value, project: &str, env: &str, sha: &str) ->
     } else {
         &spec["template"]["spec"]
     };
-    let containers = pod["containers"].as_array().cloned().unwrap_or_default();
-    let project_prefix = format!("{project}-");
-    let images: Vec<_> = containers
-        .iter()
+    pod["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|c| c["image"].as_str())
         .filter(|image| {
             let base = image
@@ -273,16 +284,35 @@ pub fn workload_status(workload: &Value, project: &str, env: &str, sha: &str) ->
                 .split(':')
                 .next()
                 .unwrap_or("");
-            base == project || base.starts_with(&project_prefix)
+            patterns
+                .iter()
+                .any(|pattern| matches_pattern(pattern, base))
         })
-        .collect();
+        .collect()
+}
+
+fn workload_status(
+    workload: &Value,
+    images: &[&str],
+    tag_rule: &str,
+    sha: &str,
+    watch_only: bool,
+) -> (bool, String) {
+    let kind = workload["kind"].as_str().unwrap_or("");
+    let spec = &workload["spec"];
     if images.is_empty() {
         return (false, "프로젝트 이미지 매핑 없음".into());
     }
-    if !images.iter().all(|image| image_matches(image, env, sha)) {
+    if !images
+        .iter()
+        .all(|image| image_matches(image, tag_rule, sha))
+    {
         return (false, format!("새 이미지 대기 · {}", images.join(", ")));
     }
     if kind == "CronJob" {
+        if watch_only {
+            return (true, "새 CronJob 템플릿 반영 · 실행 상태는 별도".into());
+        }
         return (
             false,
             "새 CronJob 템플릿 확인 · 스케줄 실행 전에는 배포 성공을 확정할 수 없습니다".into(),
@@ -351,26 +381,25 @@ pub fn workload_status(workload: &Value, project: &str, env: &str, sha: &str) ->
     )
 }
 
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub namespace: &'a str,
-    pub project: &'a str,
-    pub environment: Environment,
-    pub sha: &'a str,
+    pub app_patterns: &'a [String],
+    pub image_names: &'a [String],
+    pub image_tag: &'a str,
+    pub watch_only: bool,
 }
 
 pub fn watch(
     r: &Runner,
     clusters: &mut [Cluster],
     target: Target<'_>,
+    sha: &str,
     poll: Poll,
     tx: &Sender<Event>,
 ) -> Result<()> {
-    let Target {
-        namespace: ns,
-        project,
-        environment: env,
-        sha,
-    } = target;
+    let ns = target.namespace;
+    let watch_only = target.watch_only;
     let Poll { timeout, interval } = poll;
     let start = Instant::now();
     loop {
@@ -441,21 +470,23 @@ pub fn watch(
                     .iter()
                     .filter(|res| workload_kind(res["kind"].as_str().unwrap_or("")).is_some())
                 {
-                    workloads += 1;
                     let workload = read_workload(r, &cluster.context, resource)?;
+                    let images = project_images(&workload, target.image_names);
+                    if watch_only && resource["kind"] == "CronJob" && images.is_empty() {
+                        details.push("별도 이미지 CronJob".into());
+                        continue;
+                    }
+                    workloads += 1;
                     if workload["status"]["phase"] == "Degraded" || condition(&workload, "Failed") {
                         bail!("{} / {name}: workload 실패", cluster.context);
                     }
-                    let (ok, detail) = workload_status(&workload, project, env.name(), sha);
+                    let (ok, detail) =
+                        workload_status(&workload, &images, target.image_tag, sha, watch_only);
                     ready &= ok;
                     details.push(detail);
                 }
                 all_ready &= ready;
-                let site = cluster
-                    .context
-                    .strip_prefix("billing-")
-                    .unwrap_or(&cluster.context)
-                    .trim_end_matches("-context");
+                let site = cluster.dc.as_deref().unwrap_or(&cluster.context);
                 rows.push(Row {
                     name: format!("{site} / {name}"),
                     state: if ready { State::Done } else { State::Running },
@@ -484,16 +515,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn rollout() -> Value {
-        json!({"kind":"Rollout","metadata":{"generation":8},"spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"registry/evian-payment:sandbox-abcdef1234"},{"image":"registry/apm:2"}]}}},"status":{"phase":"Healthy","observedGeneration":"8","replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2,"currentPodHash":"new","stableRS":"new","conditions":[{"type":"Completed","status":"True"}]}})
+        json!({"kind":"Rollout","metadata":{"generation":8},"spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"registry/webapp-payment:sandbox-abcdef1234"},{"image":"registry/apm:2"}]}}},"status":{"phase":"Healthy","observedGeneration":"8","replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2,"currentPodHash":"new","stableRS":"new","conditions":[{"type":"Completed","status":"True"}]}})
+    }
+    fn status(workload: &Value, project: &str, env: &str, sha: &str) -> (bool, String) {
+        workload_status(
+            workload,
+            &project_images(workload, &[project.into(), format!("{project}-*")]),
+            &format!("{env}-{{short-sha}}"),
+            sha,
+            false,
+        )
     }
     #[test]
     fn rejects_stale_images_even_if_healthy() {
-        assert!(workload_status(&rollout(), "evian", "sandbox", "abcdef1234567890").0);
-        assert!(!workload_status(&rollout(), "evian", "sandbox", "bbbbbb1234567890").0);
-        assert!(!workload_status(&rollout(), "evian", "beta", "abcdef1234567890").0);
+        assert!(status(&rollout(), "webapp", "sandbox", "abcdef1234567890").0);
+        assert!(!status(&rollout(), "webapp", "sandbox", "bbbbbb1234567890").0);
+        assert!(!status(&rollout(), "webapp", "beta", "abcdef1234567890").0);
         assert!(!image_matches(
             "repo/image:sandbox-abc",
-            "sandbox",
+            "sandbox-{short-sha}",
             "abcdef"
         ));
     }
@@ -501,18 +541,18 @@ mod tests {
     fn waits_for_controller_and_stable_replicaset() {
         let mut r = rollout();
         r["status"]["observedGeneration"] = json!(7);
-        assert!(!workload_status(&r, "evian", "sandbox", "abcdef1234567890").0);
+        assert!(!status(&r, "webapp", "sandbox", "abcdef1234567890").0);
         r["status"]["observedGeneration"] = json!(8);
         r["status"]["stableRS"] = json!("old");
-        assert!(!workload_status(&r, "evian", "sandbox", "abcdef1234567890").0);
+        assert!(!status(&r, "webapp", "sandbox", "abcdef1234567890").0);
     }
     #[test]
     fn deployment_waits_for_old_pods_to_leave() {
         let mut r = rollout();
         r["kind"] = json!("Deployment");
         r["status"]["replicas"] = json!(3);
-        assert!(!workload_status(&r, "evian", "sandbox", "abcdef1234567890").0);
+        assert!(!status(&r, "webapp", "sandbox", "abcdef1234567890").0);
         r["status"]["replicas"] = json!(2);
-        assert!(workload_status(&r, "evian", "sandbox", "abcdef1234567890").0);
+        assert!(status(&r, "webapp", "sandbox", "abcdef1234567890").0);
     }
 }

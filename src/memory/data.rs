@@ -105,6 +105,7 @@ pub struct Container {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub cluster_labels: Vec<String>,
     pub pods: Vec<Pod>,
     pub at: SystemTime,
     pub warnings: Vec<String>,
@@ -361,7 +362,14 @@ pub fn workloads(r: &Runner, ctx: &str, ns: &str, p: &Prometheus) -> Result<Disc
     })
 }
 
-pub fn snapshot(r: &Runner, ctx: &str, ns: &str, p: &Prometheus, w: &Workload) -> Result<Snapshot> {
+pub fn snapshot(
+    r: &Runner,
+    ctx: &str,
+    ns: &str,
+    p: &Prometheus,
+    w: &Workload,
+    cluster_labels: Vec<String>,
+) -> Result<Snapshot> {
     let pods = kubectl(r, ctx, &["-n", ns, "get", "pods", "-o", "json"])?;
     let rs = kubectl(r, ctx, &["-n", ns, "get", "replicasets.apps", "-o", "json"])?;
     // Verify the selected workload UID still exists: do not silently attach a replacement.
@@ -385,21 +393,7 @@ pub fn snapshot(r: &Runner, ctx: &str, ns: &str, p: &Prometheus, w: &Workload) -
         query(r, ctx, p, &metric_expr(ns, Some(&names))?)?
     };
     let mut warnings = vec![];
-    // Same metric/labels from different federated clusters must never be combined.
-    let clusters: BTreeSet<_> = samples
-        .iter()
-        .filter_map(|s| {
-            let v = s.label("billing_cluster");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        })
-        .collect();
-    if clusters.len() > 1 {
-        bail!("동일 Pod 지표가 여러 billing_cluster에서 발견되었습니다: {}. 해당 클러스터 전용 Prometheus를 선택하세요", clusters.into_iter().collect::<Vec<_>>().join(", "));
-    }
+    validate_cluster(samples.iter(), &cluster_labels)?;
     if samples.is_empty() {
         warnings.push("선택한 앱의 최신 메모리 지표가 없습니다. 0으로 해석하지 마세요.".into());
     }
@@ -468,10 +462,29 @@ pub fn snapshot(r: &Runner, ctx: &str, ns: &str, p: &Prometheus, w: &Workload) -
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Snapshot {
+        cluster_labels,
         pods: result,
         at: SystemTime::now(),
         warnings,
     })
+}
+
+pub fn validate_cluster<'a>(
+    samples: impl Iterator<Item = &'a Sample> + Clone,
+    cluster_labels: &[String],
+) -> Result<()> {
+    for key in cluster_labels {
+        let values: BTreeSet<_> = samples
+            .clone()
+            .map(|sample| sample.label(key))
+            .filter(|value| !value.is_empty())
+            .collect();
+        if values.len() > 1 {
+            let names = values.into_iter().collect::<Vec<_>>().join(", ");
+            bail!("Prometheus에 여러 {key} 지표가 섞여 있습니다 · {names} · 클러스터 전용 Prometheus를 선택하세요");
+        }
+    }
+    Ok(())
 }
 
 pub fn configured_flags(container: &Value) -> Vec<String> {

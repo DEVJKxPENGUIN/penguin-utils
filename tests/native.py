@@ -43,6 +43,9 @@ class NativeTests(unittest.TestCase):
             if backend=="sqlite":profile["path"]=str(root/"dump.sqlite3")
             if backend=="mysql":profile.update(host="127.0.0.1",port=int(os.environ["PENGUIN_TEST_MYSQL_PORT"]),database="penguin_native_test",user="root",password="",ssl_mode="REQUIRED")
             (directory/"config.json").write_text(json.dumps({"version":1,"active_profile":"test","profiles":[profile]}))
+            (directory/"settings.json").write_text(json.dumps({
+                "jvm_debug": {"image": "registry.example.test/azul/zulu-openjdk:{major}-latest"}
+            }))
             return {"PENGUIN_CONFIG_DIR":str(directory)}
         return Session(config=config,fixture=NATIVE,command=["k8s","memory","--dump"],extra_env=env,temporary_cwd=True)
     def meta(self,s):
@@ -62,7 +65,7 @@ class NativeTests(unittest.TestCase):
                     self.assertEqual(entry["targetContainerName"],"web")
                     self.assertEqual(entry["securityContext"]["runAsUser"],1000)
                     self.assertEqual(entry["securityContext"]["capabilities"]["add"],["SYS_PTRACE"])
-                    self.assertTrue(entry["image"].startswith("repo-secure.kakaocorp.com/docker-proxy-group/"))
+                    self.assertEqual(entry["image"], "registry.example.test/azul/zulu-openjdk:25.0.1-25.30")
                     s.send(b"d");s.wait(lambda:self.meta(s)["status"]=="closed")
                     meta=self.meta(s);self.assertEqual(meta["version"],3)
                     result=subprocess.run([str(PENGUIN),"dump","export",meta["id"]],env=s.environment,cwd=s.root,capture_output=True,text=True,timeout=20)
